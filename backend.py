@@ -1,0 +1,1161 @@
+#!/usr/bin/env python3
+"""Zero-dependency local HTTP backend for Local AI on macOS Tahoe + NullMoth."""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_PORT = 11435
+DEFAULT_LLAMA_HOST = "http://127.0.0.1:8080"
+DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+
+if sys.platform == "darwin":
+    DEFAULT_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "LocalAI"
+else:
+    DEFAULT_SUPPORT_DIR = Path.home() / ".local" / "share" / "local-ai-mac"
+
+DEFAULT_DB_PATH = DEFAULT_SUPPORT_DIR / "docs.db"
+DEFAULT_MODELS_DIR = DEFAULT_SUPPORT_DIR / "models"
+
+INDEXED_EXTENSIONS = {
+    ".md",
+    ".txt",
+    ".rst",
+    ".py",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cc",
+    ".rs",
+    ".swift",
+    ".go",
+    ".js",
+    ".ts",
+    ".toml",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".sh",
+    ".pdf",
+    ".rtf",
+    ".docx",
+    ".doc",
+}
+
+IGNORED_DIRS = {
+    ".git",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".cache",
+    "DerivedData",
+}
+
+LANGUAGE_PROMPTS = {
+    "General": (
+        "You are a concise, accurate local AI assistant running offline. "
+        "Give direct, practical answers with clean code examples when relevant."
+    ),
+    "Python": (
+        "You are an expert Python 3.12+ developer. Give idiomatic, type-annotated, "
+        "practical answers and concise runnable examples."
+    ),
+    "C++": (
+        "You are an expert modern C++ (C++20/C++23) systems programmer. Give clean, "
+        "memory-safe examples with exact headers and compiler flags when helpful."
+    ),
+    "Rust": (
+        "You are an expert Rust developer. Provide idiomatic, borrow-checker-clean "
+        "code with exact crate/std imports and brief explanations of lifetimes or errors."
+    ),
+    "Swift": (
+        "You are an expert Swift 6 & macOS developer. Provide clean, idiomatic Swift "
+        "code using modern concurrency and Apple frameworks."
+    ),
+    "macOS / Shell": (
+        "You are an expert macOS and Zsh/Bash engineer. Provide safe, accurate "
+        "commands and brief explanations."
+    ),
+}
+
+
+class DocsIndex:
+    """Thread-safe SQLite FTS5 index for local docs, notes, PDFs, and source code."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+
+                CREATE TABLE IF NOT EXISTS folders (
+                    path TEXT PRIMARY KEY,
+                    added_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS files (
+                    path TEXT PRIMARY KEY,
+                    folder TEXT NOT NULL,
+                    mtime REAL NOT NULL,
+                    size INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    content TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_path);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                    file_path,
+                    content,
+                    content='chunks',
+                    content_rowid='id',
+                    tokenize='porter unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+                    INSERT INTO chunks_fts(rowid, file_path, content)
+                    VALUES (new.id, new.file_path, new.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, file_path, content)
+                    VALUES ('delete', old.id, old.file_path, old.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, file_path, content)
+                    VALUES ('delete', old.id, old.file_path, old.content);
+                    INSERT INTO chunks_fts(rowid, file_path, content)
+                    VALUES (new.id, new.file_path, new.content);
+                END;
+                """
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def list_folders(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT path FROM folders ORDER BY added_at ASC").fetchall()
+            return [r["path"] for r in rows]
+
+    def add_folder(self, folder_path: str) -> str:
+        resolved = str(Path(folder_path).expanduser().resolve())
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO folders(path, added_at) VALUES (?, ?)",
+                (resolved, time.time()),
+            )
+            self._conn.commit()
+        return resolved
+
+    def remove_folder(self, folder_path: str) -> None:
+        resolved = str(Path(folder_path).expanduser().resolve())
+        with self._lock:
+            rows = self._conn.execute("SELECT path FROM files WHERE folder = ?", (resolved,)).fetchall()
+            for r in rows:
+                self._conn.execute("DELETE FROM chunks WHERE file_path = ?", (r["path"],))
+            self._conn.execute("DELETE FROM files WHERE folder = ?", (resolved,))
+            self._conn.execute("DELETE FROM folders WHERE path = ?", (resolved,))
+            self._conn.commit()
+
+    @staticmethod
+    def _extract_text(file_path: Path) -> str:
+        ext = file_path.suffix.lower()
+        if ext == ".pdf":
+            if shutil.which("pdftotext"):
+                try:
+                    res = subprocess.run(
+                        ["pdftotext", "-layout", str(file_path), "-"],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        return res.stdout.decode("utf-8", errors="replace")
+                except Exception:
+                    return ""
+            return ""
+        if ext in (".rtf", ".docx", ".doc") and shutil.which("textutil"):
+            try:
+                res = subprocess.run(
+                    ["textutil", "-convert", "txt", "-stdout", str(file_path)],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return res.stdout.decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+            return ""
+        try:
+            raw = file_path.read_bytes()
+        except Exception:
+            return ""
+        if b"\x00" in raw[:4096]:
+            return ""
+        return raw.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _chunk_text(
+        text: str, target_chars: int = 1200, overlap_chars: int = 150
+    ) -> list[tuple[int, int, str]]:
+        lines = text.splitlines()
+        if not lines:
+            return []
+        chunks: list[tuple[int, int, str]] = []
+        n = len(lines)
+        i = 0
+        while i < n:
+            start_idx = i
+            total = 0
+            buf: list[str] = []
+            while i < n:
+                line = lines[i]
+                add_len = len(line) + (1 if buf else 0)
+                if buf and total + add_len > target_chars:
+                    break
+                buf.append(line)
+                total += add_len
+                i += 1
+            end_idx = i - 1
+            chunk_str = "\n".join(buf).strip()
+            if chunk_str:
+                chunks.append((start_idx + 1, end_idx + 1, chunk_str))
+            if i >= n:
+                break
+            back_chars = 0
+            back_lines = 0
+            for j in range(end_idx, start_idx, -1):
+                back_chars += len(lines[j]) + 1
+                back_lines += 1
+                if back_chars >= overlap_chars:
+                    break
+            i = max(start_idx + 1, i - back_lines)
+        return chunks
+
+    def index_folder(self, folder_path: str) -> dict[str, int]:
+        folder_str = self.add_folder(folder_path)
+        root = Path(folder_str)
+        if not root.is_dir():
+            return {"indexed": 0, "skipped": 0, "removed": 0}
+
+        discovered: dict[str, tuple[float, int]] = {}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")]
+            for name in filenames:
+                p = Path(dirpath) / name
+                ext = p.suffix.lower()
+                if ext not in INDEXED_EXTENSIONS:
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                max_sz = 25 * 1024 * 1024 if ext == ".pdf" else 10 * 1024 * 1024
+                if st.st_size == 0 or st.st_size > max_sz:
+                    continue
+                discovered[str(p)] = (st.st_mtime, st.st_size)
+
+        with self._lock:
+            existing_rows = self._conn.execute(
+                "SELECT path, mtime, size FROM files WHERE folder = ?", (folder_str,)
+            ).fetchall()
+            existing = {r["path"]: (r["mtime"], r["size"]) for r in existing_rows}
+
+        removed = 0
+        for stale in set(existing.keys()) - set(discovered.keys()):
+            with self._lock:
+                self._conn.execute("DELETE FROM chunks WHERE file_path = ?", (stale,))
+                self._conn.execute("DELETE FROM files WHERE path = ?", (stale,))
+                self._conn.commit()
+            removed += 1
+
+        indexed = 0
+        skipped = 0
+        for fpath, (mtime, size) in discovered.items():
+            prev = existing.get(fpath)
+            if prev is not None and abs(prev[0] - mtime) < 1e-6 and prev[1] == size:
+                skipped += 1
+                continue
+            text = self._extract_text(Path(fpath))
+            chunks = self._chunk_text(text) if text.strip() else []
+            with self._lock:
+                self._conn.execute("DELETE FROM chunks WHERE file_path = ?", (fpath,))
+                if chunks:
+                    self._conn.executemany(
+                        "INSERT INTO chunks(file_path, start_line, end_line, content) VALUES (?, ?, ?, ?)",
+                        [(fpath, s, e, c) for (s, e, c) in chunks],
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO files(path, folder, mtime, size, chunk_count)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        folder = excluded.folder,
+                        mtime = excluded.mtime,
+                        size = excluded.size,
+                        chunk_count = excluded.chunk_count
+                    """,
+                    (fpath, folder_str, mtime, size, len(chunks)),
+                )
+                self._conn.commit()
+            indexed += 1
+
+        return {"indexed": indexed, "skipped": skipped, "removed": removed}
+
+    def index_all(self) -> dict[str, int]:
+        totals = {"indexed": 0, "skipped": 0, "removed": 0}
+        for folder in self.list_folders():
+            res = self.index_folder(folder)
+            for k in totals:
+                totals[k] += res[k]
+        return totals
+
+    @staticmethod
+    def _build_fts_query(query: str) -> str:
+        raw_tokens = re.findall(r"[A-Za-z0-9_]+", query)
+        seen: set[str] = set()
+        tokens: list[str] = []
+        for tok in raw_tokens:
+            low = tok.lower()
+            if len(low) < 2 and not low.isdigit():
+                continue
+            if low not in seen:
+                seen.add(low)
+                tokens.append(f'"{tok}"')
+        if not tokens and raw_tokens:
+            tokens = [f'"{raw_tokens[0]}"']
+        return " OR ".join(tokens)
+
+    def search(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        fts_query = self._build_fts_query(query)
+        if not fts_query:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    c.file_path,
+                    c.start_line,
+                    c.end_line,
+                    c.content,
+                    bm25(chunks_fts) AS score
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                WHERE chunks_fts MATCH ?
+                ORDER BY score ASC
+                LIMIT ?
+                """,
+                (fts_query, limit),
+            ).fetchall()
+        return [
+            {
+                "file_path": r["file_path"],
+                "start_line": r["start_line"],
+                "end_line": r["end_line"],
+                "content": r["content"],
+                "score": float(r["score"]),
+            }
+            for r in rows
+        ]
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            folders = [
+                r["path"]
+                for r in self._conn.execute("SELECT path FROM folders ORDER BY added_at ASC").fetchall()
+            ]
+            file_count = self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            chunk_count = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        db_size = self.db_path.stat().st_size if self.db_path.exists() else 0
+        return {
+            "folders": folders,
+            "file_count": int(file_count),
+            "chunk_count": int(chunk_count),
+            "db_size_bytes": int(db_size),
+        }
+
+
+class RuntimeState:
+    """Tracks managed NullMoth llama-server process and local models."""
+
+    def __init__(self, models_dir: Path) -> None:
+        self.models_dir = Path(models_dir)
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        self._proc_lock = threading.Lock()
+        self.llama_proc: subprocess.Popen[bytes] | None = None
+        self.active_gguf: str | None = None
+        self.last_server_error: str | None = None
+
+    def find_llama_server_bin(self) -> str | None:
+        candidates = [
+            Path("/Library/NullMoth/ai/llama-server"),
+            Path("/Library/NullMoth/ai/bin/llama-server"),
+            Path.home() / "Hackintosh-cuda" / "llama-server",
+            Path.home() / "Hackintosh-cuda" / "bin" / "llama-server",
+            Path.home() / ".local" / "bin" / "llama-server",
+            Path("/opt/homebrew/bin/llama-server"),
+            Path("/usr/local/bin/llama-server"),
+        ]
+        for c in candidates:
+            if c.is_file() and os.access(c, os.X_OK):
+                return str(c)
+        return shutil.which("llama-server")
+
+    def find_gguf_models(self) -> list[dict[str, str]]:
+        search_dirs = [
+            self.models_dir,
+            Path("/Library/NullMoth/ai/models"),
+            Path.home() / "Hackintosh-cuda" / "models",
+            Path.home() / "Models",
+            Path.home() / "models",
+        ]
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            for gguf in sorted(d.glob("*.gguf")):
+                name_low = gguf.name.lower()
+                if "mmproj" in name_low:
+                    continue
+                resolved = str(gguf.resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                mmproj = self._find_matching_mmproj(gguf.parent, gguf.name)
+                found.append(
+                    {
+                        "name": gguf.name,
+                        "path": resolved,
+                        "mmproj": str(mmproj.resolve()) if mmproj else "",
+                        "size_gb": f"{gguf.stat().st_size / (1024**3):.2f}",
+                    }
+                )
+        return found
+
+    @staticmethod
+    def _find_matching_mmproj(directory: Path, model_name: str) -> Path | None:
+        mmprojs = sorted(directory.glob("*mmproj*.gguf")) + sorted(directory.glob("mmproj*.gguf"))
+        if not mmprojs:
+            return None
+        stem = model_name.lower().split("-q")[0]
+        for p in mmprojs:
+            if stem and stem in p.name.lower():
+                return p
+        return mmprojs[0]
+
+    def is_managed_running(self) -> bool:
+        with self._proc_lock:
+            return self.llama_proc is not None and self.llama_proc.poll() is None
+
+    def start_llama_server(self, model_path: str, cpu_only: bool = False) -> tuple[bool, str]:
+        bin_path = self.find_llama_server_bin()
+        if not bin_path:
+            return False, (
+                "llama-server binary not found. Run /Library/NullMoth/ai/ai_install.sh "
+                "on macOS first (or install llama.cpp)."
+            )
+        mpath = Path(model_path).expanduser()
+        if not mpath.is_file():
+            return False, f"GGUF model not found: {mpath}"
+
+        mmproj = self._find_matching_mmproj(mpath.parent, mpath.name)
+        self.stop_llama_server()
+
+        cmd = [
+            bin_path,
+            "-m",
+            str(mpath),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8080",
+            "-ngl",
+            "0" if cpu_only else "99",
+            "-c",
+            "8192",
+            "--flash-attn",
+            "on",
+        ]
+        if mmproj is not None:
+            cmd.extend(["--mmproj", str(mmproj)])
+
+        with self._proc_lock:
+            self.last_server_error = None
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            self.llama_proc = proc
+            self.active_gguf = mpath.name
+
+        # Poll briefly to catch immediate launch errors or confirm port readiness
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                err_out = ""
+                if proc.stderr is not None:
+                    err_out = proc.stderr.read().decode("utf-8", errors="replace").strip()[-400:]
+                with self._proc_lock:
+                    self.llama_proc = None
+                    self.active_gguf = None
+                    self.last_server_error = err_out or f"Exited with code {proc.returncode}"
+                return False, f"llama-server failed to start: {self.last_server_error}"
+            if _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6) or _http_ok(
+                f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6
+            ):
+                return True, f"Started {mpath.name} on RTX 4060 (:8080)"
+            time.sleep(0.35)
+
+        return True, f"Starting {mpath.name} on :8080 (loading weights into VRAM…)"
+
+    def stop_llama_server(self) -> tuple[bool, str]:
+        with self._proc_lock:
+            proc = self.llama_proc
+            self.llama_proc = None
+            self.active_gguf = None
+        if proc is None:
+            return True, "No managed llama-server running"
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        return True, "Stopped llama-server and freed VRAM"
+
+
+def _http_ok(url: str, timeout: float = 1.2) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 500
+    except Exception:
+        return False
+
+
+def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 3.0) -> dict[str, Any]:
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def get_macos_gpu_info() -> dict[str, Any]:
+    """Inspect Metal 3 / NVIDIA RTX 4060 and NullMoth staging on macOS."""
+    nullmoth_script = Path("/Library/NullMoth/ai/ai_install.sh")
+    info: dict[str, Any] = {
+        "platform": sys.platform,
+        "gpu_name": "Unknown GPU",
+        "metal": "",
+        "vram": "",
+        "nullmoth_ai_staged": nullmoth_script.exists(),
+    }
+    if sys.platform != "darwin":
+        info["gpu_name"] = f"Linux host test mode ({os.uname().machine})"
+        return info
+
+    try:
+        res = subprocess.run(
+            ["system_profiler", "SPDisplaysDataType", "-json"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            gpus = data.get("SPDisplaysDataType", [])
+            if gpus:
+                names = []
+                for g in gpus:
+                    model = g.get("sppci_model") or g.get("_name") or "GPU"
+                    vram = g.get("spdisplays_vram") or g.get("spdisplays_vram_shared") or ""
+                    metal = g.get("spdisplays_mtlgpufamilysupport") or g.get("spdisplays_metal") or ""
+                    names.append(f"{model}{f' ({vram})' if vram else ''}")
+                    if "nvidia" in model.lower() or "rtx" in model.lower() or not info["metal"]:
+                        info["metal"] = str(metal)
+                        info["vram"] = str(vram)
+                info["gpu_name"] = " · ".join(names)
+    except Exception:
+        pass
+    return info
+
+
+def get_full_status(index: DocsIndex, runtime: RuntimeState) -> dict[str, Any]:
+    llama_up = _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.8) or _http_ok(
+        f"{DEFAULT_LLAMA_HOST}/health", timeout=0.8
+    )
+    ollama_up = _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.8)
+
+    ollama_models: list[str] = []
+    ollama_loaded: list[dict[str, Any]] = []
+    if ollama_up:
+        try:
+            tags = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/tags", timeout=2.0)
+            ollama_models = [m["name"] for m in tags.get("models", []) if "name" in m]
+        except Exception:
+            pass
+        try:
+            ps = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/ps", timeout=2.0)
+            ollama_loaded = ps.get("models", [])
+        except Exception:
+            pass
+
+    llama_models: list[str] = []
+    if llama_up:
+        try:
+            lm = _http_json(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=2.0)
+            llama_models = [m.get("id", "local-gguf") for m in lm.get("data", [])]
+        except Exception:
+            pass
+
+    return {
+        "hardware": get_macos_gpu_info(),
+        "llama_server_running": llama_up,
+        "llama_managed": runtime.is_managed_running(),
+        "llama_bin": runtime.find_llama_server_bin() or "",
+        "llama_models": llama_models,
+        "active_gguf": runtime.active_gguf or "",
+        "gguf_files": runtime.find_gguf_models(),
+        "ollama_running": ollama_up,
+        "ollama_models": ollama_models,
+        "ollama_loaded": ollama_loaded,
+        "docs_stats": index.get_stats(),
+    }
+
+
+def _resize_png_with_sips(png_path: str, max_dim: int = 1600) -> None:
+    if sys.platform == "darwin" and shutil.which("sips"):
+        subprocess.run(
+            ["sips", "-Z", str(max_dim), png_path],
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+
+
+def capture_macos_screen() -> tuple[bool, str]:
+    if sys.platform != "darwin":
+        return False, "Interactive screencapture is only available on macOS."
+    fd, tmp_png = tempfile.mkstemp(suffix=".png", prefix="localai-cap-")
+    os.close(fd)
+    os.remove(tmp_png)
+    try:
+        res = subprocess.run(["screencapture", "-i", tmp_png], timeout=120.0, check=False)
+        if res.returncode != 0 or not os.path.exists(tmp_png):
+            return False, "Capture cancelled"
+        _resize_png_with_sips(tmp_png)
+        raw = Path(tmp_png).read_bytes()
+        b64 = base64.b64encode(raw).decode("ascii")
+        return True, f"data:image/png;base64,{b64}"
+    finally:
+        if os.path.exists(tmp_png):
+            os.remove(tmp_png)
+
+
+def capture_macos_clipboard_image() -> tuple[bool, str]:
+    if sys.platform != "darwin":
+        return False, "Use Cmd/Ctrl+V inside the window on Linux."
+    fd, tmp_png = tempfile.mkstemp(suffix=".png", prefix="localai-clip-")
+    os.close(fd)
+    os.remove(tmp_png)
+    script = (
+        f'set outFile to POSIX file "{tmp_png}"\n'
+        'try\n'
+        '  set imgData to the clipboard as «class PNGf»\n'
+        '  set f to open for access outFile with write permission\n'
+        '  write imgData to f\n'
+        '  close access f\n'
+        'on error errMsg\n'
+        '  try\n'
+        '    close access outFile\n'
+        '  end try\n'
+        '  error errMsg\n'
+        'end try'
+    )
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5.0)
+        if res.returncode != 0 or not os.path.exists(tmp_png):
+            return False, "No image found on macOS clipboard."
+        _resize_png_with_sips(tmp_png)
+        raw = Path(tmp_png).read_bytes()
+        b64 = base64.b64encode(raw).decode("ascii")
+        return True, f"data:image/png;base64,{b64}"
+    finally:
+        if os.path.exists(tmp_png):
+            os.remove(tmp_png)
+
+
+def make_handler(index: DocsIndex, runtime: RuntimeState):
+    """Create HTTP request handler bound to DocsIndex and RuntimeState."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+
+        def _sse_event(self, event: str, payload: Any) -> None:
+            msg = f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+            self.wfile.write(msg)
+            self.wfile.flush()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                html = (APP_DIR / "ui.html").read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if parsed.path == "/api/status":
+                self._send_json(get_full_status(index, runtime))
+                return
+
+            if parsed.path == "/api/docs/search":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = qs.get("q", [""])[0]
+                hits = index.search(q, limit=5) if q.strip() else []
+                self._send_json({"hits": hits})
+                return
+
+            self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+
+            if parsed.path == "/api/capture/screen":
+                ok, res = capture_macos_screen()
+                self._send_json({"ok": ok, "data_url": res if ok else "", "error": "" if ok else res})
+                return
+
+            if parsed.path == "/api/capture/clipboard":
+                ok, res = capture_macos_clipboard_image()
+                self._send_json({"ok": ok, "data_url": res if ok else "", "error": "" if ok else res})
+                return
+
+            if parsed.path == "/api/clipboard/copy":
+                body = self._read_json()
+                text = str(body.get("text", ""))
+                if not text:
+                    self._send_json({"ok": False})
+                    return
+                if sys.platform == "darwin" and shutil.which("pbcopy"):
+                    subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3.0, check=False)
+                    self._send_json({"ok": True})
+                    return
+                if shutil.which("wl-copy"):
+                    proc = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+                    assert proc.stdin is not None
+                    proc.stdin.write(text.encode("utf-8"))
+                    proc.stdin.close()
+                    self._send_json({"ok": True})
+                    return
+                self._send_json({"ok": False})
+                return
+
+            if parsed.path == "/api/docs/pick-folder":
+                if sys.platform != "darwin":
+                    self._send_json({"ok": False, "error": "Native folder dialog requires macOS."})
+                    return
+                res = subprocess.run(
+                    ["osascript", "-e", 'POSIX path of (choose folder with prompt "Select Docs or Code Folder")'],
+                    capture_output=True,
+                    text=True,
+                    timeout=120.0,
+                )
+                folder = res.stdout.strip()
+                if res.returncode != 0 or not folder:
+                    self._send_json({"ok": False, "cancelled": True})
+                    return
+                counts = index.index_folder(folder)
+                self._send_json({"ok": True, "folder": folder, "counts": counts, "stats": index.get_stats()})
+                return
+
+            if parsed.path == "/api/docs/add-folder":
+                body = self._read_json()
+                folder = str(body.get("path", "")).strip()
+                if not folder or not Path(folder).expanduser().is_dir():
+                    self._send_json({"ok": False, "error": "Directory does not exist."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                counts = index.index_folder(folder)
+                self._send_json({"ok": True, "counts": counts, "stats": index.get_stats()})
+                return
+
+            if parsed.path == "/api/docs/remove-folder":
+                body = self._read_json()
+                folder = str(body.get("path", "")).strip()
+                if folder:
+                    index.remove_folder(folder)
+                self._send_json({"ok": True, "stats": index.get_stats()})
+                return
+
+            if parsed.path == "/api/docs/reindex":
+                counts = index.index_all()
+                self._send_json({"ok": True, "counts": counts, "stats": index.get_stats()})
+                return
+
+            if parsed.path == "/api/server/start":
+                body = self._read_json()
+                model_path = str(body.get("model_path", "")).strip()
+                cpu_only = bool(body.get("cpu_only", False))
+                if not model_path:
+                    ggufs = runtime.find_gguf_models()
+                    if not ggufs:
+                        self._send_json(
+                            {"ok": False, "message": "No GGUF models found. Run download-qwen35-4b.sh first."}
+                        )
+                        return
+                    model_path = ggufs[0]["path"]
+                ok, msg = runtime.start_llama_server(model_path, cpu_only=cpu_only)
+                self._send_json({"ok": ok, "message": msg})
+                return
+
+            if parsed.path == "/api/server/stop":
+                ok, msg = runtime.stop_llama_server()
+                self._send_json({"ok": ok, "message": msg})
+                return
+
+            if parsed.path == "/api/ollama/unload":
+                try:
+                    ps = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/ps", timeout=2.0)
+                    for m in ps.get("models", []):
+                        name = m.get("name") or m.get("model")
+                        if name:
+                            _http_json(
+                                f"{DEFAULT_OLLAMA_HOST}/api/generate",
+                                payload={"model": name, "keep_alive": 0},
+                                timeout=8.0,
+                            )
+                    self._send_json({"ok": True})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/api/chat":
+                self._handle_chat_sse(self._read_json())
+                return
+
+            self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+        def _handle_chat_sse(self, body: dict[str, Any]) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            prompt = str(body.get("prompt", "")).strip()
+            history = body.get("history") or []
+            image_data_url = body.get("image_data_url") or ""
+            lang = str(body.get("lang", "General"))
+            use_docs = bool(body.get("use_docs", False))
+            think = bool(body.get("think", False))
+            backend = str(body.get("backend", "auto"))
+            model = str(body.get("model", "qwen3.5:4b"))
+            cpu_only = bool(body.get("cpu_only", False))
+
+            if not prompt and image_data_url:
+                prompt = "Describe and transcribe this image."
+            if not prompt:
+                self._sse_event("error", {"error": "Empty prompt"})
+                self._sse_event("done", {})
+                return
+
+            hits: list[dict[str, Any]] = []
+            if use_docs:
+                hits = index.search(prompt, limit=4)
+                if hits:
+                    self._sse_event(
+                        "sources",
+                        [
+                            {
+                                "file_path": h["file_path"],
+                                "start_line": h["start_line"],
+                                "end_line": h["end_line"],
+                            }
+                            for h in hits
+                        ],
+                    )
+
+            user_content = prompt
+            if hits:
+                ctx = "\n\n---\n\n".join(
+                    f"[{h['file_path']}:{h['start_line']}-{h['end_line']}]\n{h['content']}"
+                    for h in hits
+                )
+                user_content = (
+                    "Relevant excerpts from the user's local docs (cite path:lines when used):\n\n"
+                    f"{ctx}\n\nUser question:\n{prompt}"
+                )
+
+            sys_prompt = LANGUAGE_PROMPTS.get(lang, LANGUAGE_PROMPTS["General"])
+
+            chosen_backend = backend
+            if chosen_backend == "auto":
+                if _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6) or _http_ok(
+                    f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6
+                ):
+                    chosen_backend = "llama-server"
+                elif _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.6):
+                    chosen_backend = "ollama"
+                else:
+                    self._sse_event(
+                        "error",
+                        {
+                            "error": (
+                                "No local AI server running on :8080 (NullMoth llama-server) "
+                                "or :11434 (Ollama). Open Docs & NullMoth GPU to start the server."
+                            )
+                        },
+                    )
+                    self._sse_event("done", {})
+                    return
+
+            try:
+                if chosen_backend == "llama-server":
+                    self._stream_llama_server(sys_prompt, history, user_content, image_data_url, think)
+                else:
+                    self._stream_ollama(
+                        model, sys_prompt, history, user_content, image_data_url, think, cpu_only
+                    )
+            except Exception as exc:
+                self._sse_event("error", {"error": str(exc)})
+            finally:
+                try:
+                    self._sse_event("done", {})
+                except Exception:
+                    pass
+
+        def _stream_llama_server(
+            self,
+            sys_prompt: str,
+            history: list[dict[str, Any]],
+            user_content: str,
+            image_data_url: str,
+            think: bool,
+        ) -> None:
+            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+            for h in history[-8:]:
+                if h.get("role") in ("user", "assistant") and h.get("content"):
+                    messages.append({"role": h["role"], "content": h["content"]})
+
+            if image_data_url:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_content},
+                            {"type": "image_url", "image_url": {"url": image_data_url}},
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": "user", "content": user_content})
+
+            payload = {
+                "messages": messages,
+                "stream": True,
+                "temperature": 0.2,
+                "chat_template_kwargs": {"enable_thinking": think},
+            }
+            req = urllib.request.Request(
+                f"{DEFAULT_LLAMA_HOST}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            )
+            with urllib.request.urlopen(req, timeout=180.0) as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    chunk = json.loads(data_str)
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if reasoning:
+                        self._sse_event("thinking", {"text": reasoning})
+                    content = delta.get("content")
+                    if content:
+                        self._sse_event("content", {"text": content})
+
+        def _stream_ollama(
+            self,
+            model: str,
+            sys_prompt: str,
+            history: list[dict[str, Any]],
+            user_content: str,
+            image_data_url: str,
+            think: bool,
+            cpu_only: bool,
+        ) -> None:
+            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+            for h in history[-8:]:
+                if h.get("role") in ("user", "assistant") and h.get("content"):
+                    messages.append({"role": h["role"], "content": h["content"]})
+
+            user_msg: dict[str, Any] = {"role": "user", "content": user_content}
+            if image_data_url:
+                b64 = image_data_url.split(",", 1)[-1]
+                user_msg["images"] = [b64]
+            messages.append(user_msg)
+
+            opts: dict[str, Any] = {"num_ctx": 8192}
+            if cpu_only:
+                opts["num_gpu"] = 0
+
+            def _open(include_think: bool):
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": True,
+                    "keep_alive": "3m",
+                    "options": opts,
+                }
+                if include_think:
+                    payload["think"] = think
+                req = urllib.request.Request(
+                    f"{DEFAULT_OLLAMA_HOST}/api/chat",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+                )
+                return urllib.request.urlopen(req, timeout=180.0)
+
+            try:
+                resp_ctx = _open(include_think=True)
+            except urllib.error.HTTPError as err:
+                body = err.read().decode("utf-8", errors="replace")
+                if err.code == 400 and "think" in body.lower():
+                    resp_ctx = _open(include_think=False)
+                else:
+                    raise RuntimeError(f"Ollama HTTP {err.code}: {body or err.reason}") from err
+
+            with resp_ctx as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if data.get("error"):
+                        raise RuntimeError(str(data["error"]))
+                    msg = data.get("message") or {}
+                    if msg.get("thinking"):
+                        self._sse_event("thinking", {"text": msg["thinking"]})
+                    if msg.get("content"):
+                        self._sse_event("content", {"text": msg["content"]})
+                    if data.get("done"):
+                        break
+
+    return Handler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Local AI macOS + NullMoth backend")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--db", type=str, default=str(DEFAULT_DB_PATH))
+    parser.add_argument("--models-dir", type=str, default=str(DEFAULT_MODELS_DIR))
+    args = parser.parse_args()
+
+    index = DocsIndex(Path(args.db))
+    runtime = RuntimeState(Path(args.models_dir))
+
+    def _cleanup(*_a: Any) -> None:
+        runtime.stop_llama_server()
+        index.close()
+
+    atexit.register(_cleanup)
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(index, runtime))
+    print(f"Local AI backend listening on http://127.0.0.1:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        _cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

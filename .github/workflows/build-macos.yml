@@ -1,0 +1,104 @@
+name: Build macOS Universal App (NullMoth + Tahoe)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-universal:
+    name: Build Universal (x86_64 + arm64) on macOS 26
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Print macOS & toolchain versions
+        run: |
+          sw_vers
+          swift --version
+          python3 --version
+
+      - name: Validate backend, scripts, and SQLite FTS5 self-test
+        run: |
+          python3 -m py_compile backend.py
+          bash -n install-mac.sh download-qwen35-4b.sh scripts/build-dmg.sh
+          python3 - <<'PY'
+          import json, shutil, subprocess, sys, tempfile, time, urllib.request
+          from pathlib import Path
+
+          tmp = tempfile.mkdtemp(prefix="ci_localai_")
+          proc = None
+          try:
+              db_path = Path(tmp) / "docs.db"
+              docs_dir = Path(tmp) / "docs"
+              docs_dir.mkdir()
+              (docs_dir / "rust.rs").write_text("tokio::select! { _ = a => {}, _ = b => {} }\n")
+              (docs_dir / "cpp.cpp").write_text("std::variant<int, double> v = 42;\n")
+
+              proc = subprocess.Popen(
+                  [sys.executable, "backend.py", "--port", "11499", "--db", str(db_path), "--models-dir", tmp],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              )
+              for _ in range(25):
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:11499/api/status", timeout=1) as r:
+                          if r.status == 200:
+                              break
+                  except Exception:
+                      time.sleep(0.2)
+
+              with urllib.request.urlopen("http://127.0.0.1:11499/", timeout=2) as r:
+                  assert r.status == 200 and b"<title>Local AI" in r.read()
+
+              req = urllib.request.Request(
+                  "http://127.0.0.1:11499/api/docs/add-folder",
+                  data=json.dumps({"path": str(docs_dir)}).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=5) as r:
+                  assert json.loads(r.read().decode())["counts"]["indexed"] == 2
+
+              with urllib.request.urlopen("http://127.0.0.1:11499/api/docs/search?q=tokio::select!", timeout=3) as r:
+                  hits = json.loads(r.read().decode())["hits"]
+                  assert hits and hits[0]["file_path"].endswith("rust.rs")
+
+              print("CI_BACKEND_SELFTEST_OK")
+          finally:
+              if proc is not None:
+                  proc.terminate()
+                  proc.wait(timeout=3)
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+      - name: Build Universal Local AI.app, .dmg, and .zip
+        env:
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '1.0.0' }}
+        run: |
+          VERSION="${VERSION#v}" bash scripts/build-dmg.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAI-macOS-Universal
+          path: |
+            dist/LocalAI-macOS-Universal.dmg
+            dist/LocalAI-macOS-Universal.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/LocalAI-macOS-Universal.dmg
+            dist/LocalAI-macOS-Universal.zip
+            dist/SHA256SUMS.txt
