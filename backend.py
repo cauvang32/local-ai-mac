@@ -39,45 +39,50 @@ else:
 DEFAULT_DB_PATH = DEFAULT_SUPPORT_DIR / "docs.db"
 DEFAULT_MODELS_DIR = DEFAULT_SUPPORT_DIR / "models"
 
+MODEL_CATALOG = [
+    {
+        "id": "qwen3.5-4b",
+        "name": "Qwen 3.5 4B (Code + Vision/OCR)",
+        "size_label": "~3.4 GB",
+        "description": "Recommended balance for Python/C++/Rust/Swift and accurate screen OCR.",
+        "files": [
+            {
+                "filename": "Qwen3.5-4B-Q4_K_M.gguf",
+                "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+            },
+            {
+                "filename": "mmproj-F16.gguf",
+                "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf",
+            },
+        ],
+    },
+    {
+        "id": "qwen3.5-2b",
+        "name": "Qwen 3.5 2B (Ultra-Light + Vision/OCR)",
+        "size_label": "~2.0 GB",
+        "description": "Smallest multimodal model for instant OCR and quick syntax lookups.",
+        "files": [
+            {
+                "filename": "Qwen3.5-2B-Q4_K_M.gguf",
+                "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+            },
+            {
+                "filename": "mmproj-Qwen3.5-2B-F16.gguf",
+                "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+            },
+        ],
+    },
+]
+
 INDEXED_EXTENSIONS = {
-    ".md",
-    ".txt",
-    ".rst",
-    ".py",
-    ".c",
-    ".h",
-    ".cpp",
-    ".hpp",
-    ".cc",
-    ".rs",
-    ".swift",
-    ".go",
-    ".js",
-    ".ts",
-    ".toml",
-    ".json",
-    ".yaml",
-    ".yml",
-    ".sh",
-    ".pdf",
-    ".rtf",
-    ".docx",
-    ".doc",
+    ".md", ".txt", ".rst", ".py", ".c", ".h", ".cpp", ".hpp", ".cc",
+    ".rs", ".swift", ".go", ".js", ".ts", ".toml", ".json", ".yaml",
+    ".yml", ".sh", ".pdf", ".rtf", ".docx", ".doc",
 }
 
 IGNORED_DIRS = {
-    ".git",
-    "node_modules",
-    "target",
-    "build",
-    "dist",
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".cache",
-    "DerivedData",
+    ".git", "node_modules", "target", "build", "dist", "__pycache__",
+    ".venv", "venv", ".mypy_cache", ".pytest_cache", ".cache", "DerivedData",
 }
 
 LANGUAGE_PROMPTS = {
@@ -108,8 +113,8 @@ LANGUAGE_PROMPTS = {
 }
 
 
-class DocsIndex:
-    """Thread-safe SQLite FTS5 index for local docs, notes, PDFs, and source code."""
+class LocalStore:
+    """Thread-safe SQLite FTS5 docs index + conversation history store."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -125,6 +130,7 @@ class DocsIndex:
                 """
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
+                PRAGMA foreign_keys=ON;
 
                 CREATE TABLE IF NOT EXISTS folders (
                     path TEXT PRIMARY KEY,
@@ -173,6 +179,26 @@ class DocsIndex:
                     INSERT INTO chunks_fts(rowid, file_path, content)
                     VALUES (new.id, new.file_path, new.content);
                 END;
+
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    lang TEXT NOT NULL DEFAULT 'General',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conv_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    thinking TEXT NOT NULL DEFAULT '',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    stats_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conv_id, id);
                 """
             )
             self._conn.commit()
@@ -181,6 +207,141 @@ class DocsIndex:
         with self._lock:
             self._conn.close()
 
+    # ---- Conversations ----
+    def list_conversations(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, title, lang, updated_at FROM conversations ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def create_conversation(self, title: str = "New Chat", lang: str = "General") -> dict[str, Any]:
+        cid = uuid.uuid4().hex[:12]
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO conversations(id, title, lang, updated_at) VALUES (?, ?, ?, ?)",
+                (cid, title[:80], lang, now),
+            )
+            self._conn.commit()
+        return {"id": cid, "title": title[:80], "lang": lang, "updated_at": now}
+
+    def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conv = self._conn.execute(
+                "SELECT id, title, lang, updated_at FROM conversations WHERE id = ?", (conv_id,)
+            ).fetchone()
+            if conv is None:
+                return None
+            msgs = self._conn.execute(
+                "SELECT id, role, content, thinking, sources_json, stats_json, created_at "
+                "FROM messages WHERE conv_id = ? ORDER BY id ASC",
+                (conv_id,),
+            ).fetchall()
+            out_msgs = []
+            for m in msgs:
+                out_msgs.append(
+                    {
+                        "id": m["id"],
+                        "role": m["role"],
+                        "content": m["content"],
+                        "thinking": m["thinking"],
+                        "sources": json.loads(m["sources_json"] or "[]"),
+                        "stats": json.loads(m["stats_json"] or "{}"),
+                        "created_at": m["created_at"],
+                    }
+                )
+            d = dict(conv)
+            d["messages"] = out_msgs
+            return d
+
+    def rename_conversation(self, conv_id: str, title: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (title.strip()[:80] or "Untitled", time.time(), conv_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def add_message(
+        self,
+        conv_id: str,
+        role: str,
+        content: str,
+        thinking: str = "",
+        sources: list[dict[str, Any]] | None = None,
+        stats: dict[str, Any] | None = None,
+        lang: str = "General",
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT title FROM conversations WHERE id = ?", (conv_id,)
+            ).fetchone()
+            if exists is None:
+                title = (content.strip().splitlines()[0] if content.strip() else "New Chat")[:48]
+                self._conn.execute(
+                    "INSERT INTO conversations(id, title, lang, updated_at) VALUES (?, ?, ?, ?)",
+                    (conv_id, title, lang, now),
+                )
+            else:
+                # Auto-name untitled chats from first user message
+                if exists["title"] == "New Chat" and role == "user" and content.strip():
+                    new_title = content.strip().splitlines()[0][:48]
+                    self._conn.execute(
+                        "UPDATE conversations SET title = ?, lang = ?, updated_at = ? WHERE id = ?",
+                        (new_title, lang, now, conv_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                        (now, conv_id),
+                    )
+            self._conn.execute(
+                """
+                INSERT INTO messages(conv_id, role, content, thinking, sources_json, stats_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conv_id,
+                    role,
+                    content,
+                    thinking,
+                    json.dumps(sources or []),
+                    json.dumps(stats or {}),
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def export_markdown(self, conv_id: str) -> str | None:
+        conv = self.get_conversation(conv_id)
+        if conv is None:
+            return None
+        lines = [f"# {conv['title']}", f"*Preset: {conv['lang']}*", ""]
+        for m in conv["messages"]:
+            who = "You" if m["role"] == "user" else "Local AI"
+            lines.append(f"## {who}")
+            if m.get("sources"):
+                cites = ", ".join(
+                    f"{Path(s['file_path']).name}:{s['start_line']}-{s['end_line']}"
+                    for s in m["sources"]
+                )
+                lines.append(f"*Sources: {cites}*")
+            lines.append("")
+            lines.append(m["content"])
+            lines.append("")
+        return "\n".join(lines)
+
+    # ---- Docs FTS5 ----
     def list_folders(self) -> list[str]:
         with self._lock:
             rows = self._conn.execute("SELECT path FROM folders ORDER BY added_at ASC").fetchall()
@@ -214,9 +375,7 @@ class DocsIndex:
                 try:
                     res = subprocess.run(
                         ["pdftotext", "-layout", str(file_path), "-"],
-                        capture_output=True,
-                        timeout=30,
-                        check=False,
+                        capture_output=True, timeout=30, check=False,
                     )
                     if res.returncode == 0:
                         return res.stdout.decode("utf-8", errors="replace")
@@ -227,9 +386,7 @@ class DocsIndex:
             try:
                 res = subprocess.run(
                     ["textutil", "-convert", "txt", "-stdout", str(file_path)],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
+                    capture_output=True, timeout=30, check=False,
                 )
                 if res.returncode == 0:
                     return res.stdout.decode("utf-8", errors="replace")
@@ -383,12 +540,7 @@ class DocsIndex:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT
-                    c.file_path,
-                    c.start_line,
-                    c.end_line,
-                    c.content,
-                    bm25(chunks_fts) AS score
+                SELECT c.file_path, c.start_line, c.end_line, c.content, bm25(chunks_fts) AS score
                 FROM chunks_fts
                 JOIN chunks c ON c.id = chunks_fts.rowid
                 WHERE chunks_fts MATCH ?
@@ -425,8 +577,133 @@ class DocsIndex:
         }
 
 
+class ModelDownloader:
+    """Resumable background GGUF model downloader with live progress."""
+
+    def __init__(self, models_dir: Path) -> None:
+        self.models_dir = Path(models_dir)
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "model_id": "",
+            "current_file": "",
+            "file_index": 0,
+            "file_count": 0,
+            "downloaded_mb": 0.0,
+            "total_mb": 0.0,
+            "percent": 0.0,
+            "speed_mb_s": 0.0,
+            "error": "",
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def start(self, model_id: str) -> tuple[bool, str]:
+        entry = next((m for m in MODEL_CATALOG if m["id"] == model_id), None)
+        if entry is None:
+            return False, f"Unknown model id: {model_id}"
+        with self._lock:
+            if self._state["status"] == "downloading":
+                return False, f"Already downloading {self._state['model_id']}"
+            self._cancel.clear()
+            self._state = {
+                "status": "downloading",
+                "model_id": model_id,
+                "current_file": entry["files"][0]["filename"],
+                "file_index": 1,
+                "file_count": len(entry["files"]),
+                "downloaded_mb": 0.0,
+                "total_mb": 0.0,
+                "percent": 0.0,
+                "speed_mb_s": 0.0,
+                "error": "",
+            }
+
+        self._thread = threading.Thread(target=self._run, args=(entry,), daemon=True)
+        self._thread.start()
+        return True, f"Started downloading {entry['name']}"
+
+    def _run(self, entry: dict[str, Any]) -> None:
+        try:
+            files = entry["files"]
+            for idx, f in enumerate(files, start=1):
+                if self._cancel.is_set():
+                    with self._lock:
+                        self._state["status"] = "cancelled"
+                    return
+                dest = self.models_dir / f["filename"]
+                part = self.models_dir / f"{f['filename']}.part"
+                if dest.exists() and dest.stat().st_size > 1024 * 1024:
+                    continue
+
+                existing = part.stat().st_size if part.exists() else 0
+                headers = {"User-Agent": "LocalAI-macOS/1.0"}
+                if existing > 0:
+                    headers["Range"] = f"bytes={existing}-"
+
+                req = urllib.request.Request(f["url"], headers=headers)
+                with urllib.request.urlopen(req, timeout=60.0) as resp:
+                    status_code = getattr(resp, "status", 200)
+                    if status_code == 200 and existing > 0:
+                        existing = 0
+                    content_len = int(resp.headers.get("Content-Length") or 0)
+                    total_bytes = existing + content_len if content_len > 0 else 0
+                    mode = "ab" if existing > 0 and status_code == 206 else "wb"
+
+                    downloaded = existing
+                    t0 = time.time()
+                    bytes_since = 0
+                    with open(part, mode) as out:
+                        while not self._cancel.is_set():
+                            chunk = resp.read(256 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            bytes_since += len(chunk)
+                            now = time.time()
+                            dt = max(0.05, now - t0)
+                            if dt >= 0.3:
+                                speed = (bytes_since / (1024 * 1024)) / dt
+                                pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                                with self._lock:
+                                    self._state.update(
+                                        {
+                                            "current_file": f["filename"],
+                                            "file_index": idx,
+                                            "file_count": len(files),
+                                            "downloaded_mb": round(downloaded / (1024 * 1024), 1),
+                                            "total_mb": round(total_bytes / (1024 * 1024), 1),
+                                            "percent": round(min(99.9, pct), 1),
+                                            "speed_mb_s": round(speed, 1),
+                                        }
+                                    )
+                                t0 = now
+                                bytes_since = 0
+
+                if self._cancel.is_set():
+                    with self._lock:
+                        self._state["status"] = "cancelled"
+                    return
+                part.replace(dest)
+
+            with self._lock:
+                self._state.update({"status": "completed", "percent": 100.0, "speed_mb_s": 0.0})
+        except Exception as exc:
+            with self._lock:
+                self._state.update({"status": "error", "error": str(exc)})
+
+
 class RuntimeState:
-    """Tracks managed NullMoth llama-server process and local models."""
+    """Tracks managed NullMoth llama-server process and local GGUF models."""
 
     def __init__(self, models_dir: Path) -> None:
         self.models_dir = Path(models_dir)
@@ -465,8 +742,7 @@ class RuntimeState:
             if not d.is_dir():
                 continue
             for gguf in sorted(d.glob("*.gguf")):
-                name_low = gguf.name.lower()
-                if "mmproj" in name_low:
+                if "mmproj" in gguf.name.lower():
                     continue
                 resolved = str(gguf.resolve())
                 if resolved in seen:
@@ -513,19 +789,10 @@ class RuntimeState:
         self.stop_llama_server()
 
         cmd = [
-            bin_path,
-            "-m",
-            str(mpath),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8080",
-            "-ngl",
-            "0" if cpu_only else "99",
-            "-c",
-            "8192",
-            "--flash-attn",
-            "on",
+            bin_path, "-m", str(mpath),
+            "--host", "127.0.0.1", "--port", "8080",
+            "-ngl", "0" if cpu_only else "99",
+            "-c", "8192", "--flash-attn", "on",
         ]
         if mmproj is not None:
             cmd.extend(["--mmproj", str(mmproj)])
@@ -533,15 +800,11 @@ class RuntimeState:
         with self._proc_lock:
             self.last_server_error = None
             proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
             )
             self.llama_proc = proc
             self.active_gguf = mpath.name
 
-        # Poll briefly to catch immediate launch errors or confirm port readiness
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -597,7 +860,6 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
 
 
 def get_macos_gpu_info() -> dict[str, Any]:
-    """Inspect Metal 3 / NVIDIA RTX 4060 and NullMoth staging on macOS."""
     nullmoth_script = Path("/Library/NullMoth/ai/ai_install.sh")
     info: dict[str, Any] = {
         "platform": sys.platform,
@@ -609,14 +871,10 @@ def get_macos_gpu_info() -> dict[str, Any]:
     if sys.platform != "darwin":
         info["gpu_name"] = f"Linux host test mode ({os.uname().machine})"
         return info
-
     try:
         res = subprocess.run(
             ["system_profiler", "SPDisplaysDataType", "-json"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
+            capture_output=True, text=True, timeout=5.0, check=False,
         )
         if res.returncode == 0:
             data = json.loads(res.stdout)
@@ -637,7 +895,9 @@ def get_macos_gpu_info() -> dict[str, Any]:
     return info
 
 
-def get_full_status(index: DocsIndex, runtime: RuntimeState) -> dict[str, Any]:
+def get_full_status(
+    store: LocalStore, runtime: RuntimeState, downloader: ModelDownloader
+) -> dict[str, Any]:
     llama_up = _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.8) or _http_ok(
         f"{DEFAULT_LLAMA_HOST}/health", timeout=0.8
     )
@@ -665,6 +925,21 @@ def get_full_status(index: DocsIndex, runtime: RuntimeState) -> dict[str, Any]:
         except Exception:
             pass
 
+    gguf_files = runtime.find_gguf_models()
+    existing_names = {f["name"] for f in gguf_files}
+    catalog_view = []
+    for entry in MODEL_CATALOG:
+        main_file = entry["files"][0]["filename"]
+        catalog_view.append(
+            {
+                "id": entry["id"],
+                "name": entry["name"],
+                "size_label": entry["size_label"],
+                "description": entry["description"],
+                "installed": main_file in existing_names,
+            }
+        )
+
     return {
         "hardware": get_macos_gpu_info(),
         "llama_server_running": llama_up,
@@ -672,22 +947,19 @@ def get_full_status(index: DocsIndex, runtime: RuntimeState) -> dict[str, Any]:
         "llama_bin": runtime.find_llama_server_bin() or "",
         "llama_models": llama_models,
         "active_gguf": runtime.active_gguf or "",
-        "gguf_files": runtime.find_gguf_models(),
+        "gguf_files": gguf_files,
+        "model_catalog": catalog_view,
+        "download_status": downloader.get_status(),
         "ollama_running": ollama_up,
         "ollama_models": ollama_models,
         "ollama_loaded": ollama_loaded,
-        "docs_stats": index.get_stats(),
+        "docs_stats": store.get_stats(),
     }
 
 
 def _resize_png_with_sips(png_path: str, max_dim: int = 1600) -> None:
     if sys.platform == "darwin" and shutil.which("sips"):
-        subprocess.run(
-            ["sips", "-Z", str(max_dim), png_path],
-            capture_output=True,
-            timeout=10.0,
-            check=False,
-        )
+        subprocess.run(["sips", "-Z", str(max_dim), png_path], capture_output=True, timeout=10.0, check=False)
 
 
 def capture_macos_screen() -> tuple[bool, str]:
@@ -701,8 +973,7 @@ def capture_macos_screen() -> tuple[bool, str]:
         if res.returncode != 0 or not os.path.exists(tmp_png):
             return False, "Capture cancelled"
         _resize_png_with_sips(tmp_png)
-        raw = Path(tmp_png).read_bytes()
-        b64 = base64.b64encode(raw).decode("ascii")
+        b64 = base64.b64encode(Path(tmp_png).read_bytes()).decode("ascii")
         return True, f"data:image/png;base64,{b64}"
     finally:
         if os.path.exists(tmp_png):
@@ -734,16 +1005,48 @@ def capture_macos_clipboard_image() -> tuple[bool, str]:
         if res.returncode != 0 or not os.path.exists(tmp_png):
             return False, "No image found on macOS clipboard."
         _resize_png_with_sips(tmp_png)
-        raw = Path(tmp_png).read_bytes()
-        b64 = base64.b64encode(raw).decode("ascii")
+        b64 = base64.b64encode(Path(tmp_png).read_bytes()).decode("ascii")
         return True, f"data:image/png;base64,{b64}"
     finally:
         if os.path.exists(tmp_png):
             os.remove(tmp_png)
 
 
-def make_handler(index: DocsIndex, runtime: RuntimeState):
-    """Create HTTP request handler bound to DocsIndex and RuntimeState."""
+def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, str, int]:
+    tmp_dir = tempfile.mkdtemp(prefix="localai-pdf-")
+    try:
+        pdf_path = Path(tmp_dir) / "doc.pdf"
+        pdf_path.write_bytes(pdf_bytes)
+        pages = 1
+        if shutil.which("pdfinfo"):
+            info = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=5.0)
+            for line in info.stdout.splitlines():
+                if line.startswith("Pages:"):
+                    pages = max(1, int(line.split(":", 1)[1].strip()))
+        page = max(1, min(pages, page))
+        out_prefix = str(Path(tmp_dir) / "page")
+        out_png = Path(f"{out_prefix}.png")
+        if shutil.which("pdftoppm"):
+            subprocess.run(
+                ["pdftoppm", "-png", "-r", "180", "-f", str(page), "-l", str(page), "-singlefile", str(pdf_path), out_prefix],
+                capture_output=True, timeout=30.0, check=False,
+            )
+        elif sys.platform == "darwin" and shutil.which("sips"):
+            subprocess.run(
+                ["sips", "-s", "format", "png", str(pdf_path), "--out", str(out_png)],
+                capture_output=True, timeout=20.0, check=False,
+            )
+        if not out_png.exists():
+            return False, "PDF rendering requires pdftoppm (brew install poppler) or macOS sips.", pages
+        _resize_png_with_sips(str(out_png))
+        b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
+        return True, f"data:image/png;base64,{b64}", pages
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDownloader):
+    """Create HTTP request handler bound to LocalStore, RuntimeState, and ModelDownloader."""
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -773,7 +1076,8 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path in ("/", "/index.html"):
+            path = parsed.path
+            if path in ("/", "/index.html"):
                 html = (APP_DIR / "ui.html").read_bytes()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -782,33 +1086,124 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                 self.wfile.write(html)
                 return
 
-            if parsed.path == "/api/status":
-                self._send_json(get_full_status(index, runtime))
+            if path == "/api/status":
+                self._send_json(get_full_status(store, runtime, downloader))
                 return
 
-            if parsed.path == "/api/docs/search":
+            if path == "/api/models/download/status":
+                self._send_json(downloader.get_status())
+                return
+
+            if path == "/api/docs/search":
                 qs = urllib.parse.parse_qs(parsed.query)
                 q = qs.get("q", [""])[0]
-                hits = index.search(q, limit=5) if q.strip() else []
+                hits = store.search(q, limit=5) if q.strip() else []
                 self._send_json({"hits": hits})
+                return
+
+            if path == "/api/conversations":
+                self._send_json({"conversations": store.list_conversations()})
+                return
+
+            if path.startswith("/api/conversations/"):
+                rest = path[len("/api/conversations/"):]
+                if rest.endswith("/export"):
+                    cid = rest[:-len("/export")].strip("/")
+                    md = store.export_markdown(cid)
+                    if md is None:
+                        self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    raw = md.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="chat-{cid}.md"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                cid = rest.strip("/")
+                conv = store.get_conversation(cid)
+                if conv is None:
+                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_json(conv)
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/api/conversations/"):
+                cid = parsed.path[len("/api/conversations/"):].strip("/")
+                ok = store.delete_conversation(cid)
+                self._send_json({"ok": ok})
+                return
+            self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+        def do_PATCH(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/api/conversations/"):
+                cid = parsed.path[len("/api/conversations/"):].strip("/")
+                body = self._read_json()
+                ok = store.rename_conversation(cid, str(body.get("title", "")))
+                self._send_json({"ok": ok})
+                return
+            self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
 
-            if parsed.path == "/api/capture/screen":
+            if path == "/api/conversations":
+                body = self._read_json()
+                conv = store.create_conversation(
+                    title=str(body.get("title", "New Chat")),
+                    lang=str(body.get("lang", "General")),
+                )
+                self._send_json(conv)
+                return
+
+            if path == "/api/models/download":
+                body = self._read_json()
+                ok, msg = downloader.start(str(body.get("model_id", "qwen3.5-4b")))
+                self._send_json({"ok": ok, "message": msg})
+                return
+
+            if path == "/api/models/download/cancel":
+                downloader.cancel()
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/capture/screen":
                 ok, res = capture_macos_screen()
                 self._send_json({"ok": ok, "data_url": res if ok else "", "error": "" if ok else res})
                 return
 
-            if parsed.path == "/api/capture/clipboard":
+            if path == "/api/capture/clipboard":
                 ok, res = capture_macos_clipboard_image()
                 self._send_json({"ok": ok, "data_url": res if ok else "", "error": "" if ok else res})
                 return
 
-            if parsed.path == "/api/clipboard/copy":
+            if path == "/api/capture/pdf-page":
+                body = self._read_json()
+                data_url = str(body.get("data_url", ""))
+                page = int(body.get("page", 1))
+                if not data_url:
+                    self._send_json({"ok": False, "error": "Missing PDF data"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                raw_b64 = data_url.split(",", 1)[-1]
+                ok, out_url, total_pages = render_pdf_page_to_data_url(base64.b64decode(raw_b64), page)
+                self._send_json(
+                    {
+                        "ok": ok,
+                        "data_url": out_url if ok else "",
+                        "pages": total_pages,
+                        "error": "" if ok else out_url,
+                    }
+                )
+                return
+
+            if path == "/api/clipboard/copy":
                 body = self._read_json()
                 text = str(body.get("text", ""))
                 if not text:
@@ -828,48 +1223,46 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                 self._send_json({"ok": False})
                 return
 
-            if parsed.path == "/api/docs/pick-folder":
+            if path == "/api/docs/pick-folder":
                 if sys.platform != "darwin":
                     self._send_json({"ok": False, "error": "Native folder dialog requires macOS."})
                     return
                 res = subprocess.run(
                     ["osascript", "-e", 'POSIX path of (choose folder with prompt "Select Docs or Code Folder")'],
-                    capture_output=True,
-                    text=True,
-                    timeout=120.0,
+                    capture_output=True, text=True, timeout=120.0,
                 )
                 folder = res.stdout.strip()
                 if res.returncode != 0 or not folder:
                     self._send_json({"ok": False, "cancelled": True})
                     return
-                counts = index.index_folder(folder)
-                self._send_json({"ok": True, "folder": folder, "counts": counts, "stats": index.get_stats()})
+                counts = store.index_folder(folder)
+                self._send_json({"ok": True, "folder": folder, "counts": counts, "stats": store.get_stats()})
                 return
 
-            if parsed.path == "/api/docs/add-folder":
+            if path == "/api/docs/add-folder":
                 body = self._read_json()
                 folder = str(body.get("path", "")).strip()
                 if not folder or not Path(folder).expanduser().is_dir():
                     self._send_json({"ok": False, "error": "Directory does not exist."}, status=HTTPStatus.BAD_REQUEST)
                     return
-                counts = index.index_folder(folder)
-                self._send_json({"ok": True, "counts": counts, "stats": index.get_stats()})
+                counts = store.index_folder(folder)
+                self._send_json({"ok": True, "counts": counts, "stats": store.get_stats()})
                 return
 
-            if parsed.path == "/api/docs/remove-folder":
+            if path == "/api/docs/remove-folder":
                 body = self._read_json()
                 folder = str(body.get("path", "")).strip()
                 if folder:
-                    index.remove_folder(folder)
-                self._send_json({"ok": True, "stats": index.get_stats()})
+                    store.remove_folder(folder)
+                self._send_json({"ok": True, "stats": store.get_stats()})
                 return
 
-            if parsed.path == "/api/docs/reindex":
-                counts = index.index_all()
-                self._send_json({"ok": True, "counts": counts, "stats": index.get_stats()})
+            if path == "/api/docs/reindex":
+                counts = store.index_all()
+                self._send_json({"ok": True, "counts": counts, "stats": store.get_stats()})
                 return
 
-            if parsed.path == "/api/server/start":
+            if path == "/api/server/start":
                 body = self._read_json()
                 model_path = str(body.get("model_path", "")).strip()
                 cpu_only = bool(body.get("cpu_only", False))
@@ -877,7 +1270,7 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                     ggufs = runtime.find_gguf_models()
                     if not ggufs:
                         self._send_json(
-                            {"ok": False, "message": "No GGUF models found. Run download-qwen35-4b.sh first."}
+                            {"ok": False, "message": "No GGUF models found. Download Qwen 3.5 4B in Docs & Models."}
                         )
                         return
                     model_path = ggufs[0]["path"]
@@ -885,12 +1278,12 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                 self._send_json({"ok": ok, "message": msg})
                 return
 
-            if parsed.path == "/api/server/stop":
+            if path == "/api/server/stop":
                 ok, msg = runtime.stop_llama_server()
                 self._send_json({"ok": ok, "message": msg})
                 return
 
-            if parsed.path == "/api/ollama/unload":
+            if path == "/api/ollama/unload":
                 try:
                     ps = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/ps", timeout=2.0)
                     for m in ps.get("models", []):
@@ -906,7 +1299,7 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                     self._send_json({"ok": False, "error": str(exc)})
                 return
 
-            if parsed.path == "/api/chat":
+            if path == "/api/chat":
                 self._handle_chat_sse(self._read_json())
                 return
 
@@ -928,6 +1321,8 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
             backend = str(body.get("backend", "auto"))
             model = str(body.get("model", "qwen3.5:4b"))
             cpu_only = bool(body.get("cpu_only", False))
+            save_chat = bool(body.get("save_chat", False))
+            conv_id = str(body.get("conv_id", "")).strip()
 
             if not prompt and image_data_url:
                 prompt = "Describe and transcribe this image."
@@ -936,21 +1331,26 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                 self._sse_event("done", {})
                 return
 
+            if save_chat:
+                if not conv_id:
+                    conv_id = store.create_conversation(title="New Chat", lang=lang)["id"]
+                self._sse_event("meta", {"conv_id": conv_id})
+                store.add_message(conv_id, "user", prompt, lang=lang)
+
             hits: list[dict[str, Any]] = []
+            sources_payload: list[dict[str, Any]] = []
             if use_docs:
-                hits = index.search(prompt, limit=4)
+                hits = store.search(prompt, limit=4)
                 if hits:
-                    self._sse_event(
-                        "sources",
-                        [
-                            {
-                                "file_path": h["file_path"],
-                                "start_line": h["start_line"],
-                                "end_line": h["end_line"],
-                            }
-                            for h in hits
-                        ],
-                    )
+                    sources_payload = [
+                        {
+                            "file_path": h["file_path"],
+                            "start_line": h["start_line"],
+                            "end_line": h["end_line"],
+                        }
+                        for h in hits
+                    ]
+                    self._sse_event("sources", sources_payload)
 
             user_content = prompt
             if hits:
@@ -979,19 +1379,48 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                         {
                             "error": (
                                 "No local AI server running on :8080 (NullMoth llama-server) "
-                                "or :11434 (Ollama). Open Docs & NullMoth GPU to start the server."
+                                "or :11434 (Ollama). Click Start RTX 4060 Server in Docs & Models."
                             )
                         },
                     )
                     self._sse_event("done", {})
                     return
 
+            t_start = time.time()
+            acc_content: list[str] = []
+            acc_thinking: list[str] = []
+            stats_out: dict[str, Any] = {}
             try:
                 if chosen_backend == "llama-server":
-                    self._stream_llama_server(sys_prompt, history, user_content, image_data_url, think)
+                    stats_out = self._stream_llama_server(
+                        sys_prompt, history, user_content, image_data_url, think, acc_content, acc_thinking
+                    )
                 else:
-                    self._stream_ollama(
-                        model, sys_prompt, history, user_content, image_data_url, think, cpu_only
+                    stats_out = self._stream_ollama(
+                        model, sys_prompt, history, user_content, image_data_url, think, cpu_only,
+                        acc_content, acc_thinking,
+                    )
+
+                elapsed = max(0.05, time.time() - t_start)
+                if not stats_out:
+                    approx_tokens = max(1, len("".join(acc_content + acc_thinking)) // 4)
+                    stats_out = {
+                        "tokens": approx_tokens,
+                        "elapsed_s": round(elapsed, 2),
+                        "tps": round(approx_tokens / elapsed, 1),
+                        "backend": "NullMoth RTX 4060" if chosen_backend == "llama-server" else "Ollama",
+                    }
+                self._sse_event("stats", stats_out)
+
+                if save_chat and conv_id and (acc_content or acc_thinking):
+                    store.add_message(
+                        conv_id,
+                        "assistant",
+                        "".join(acc_content).strip(),
+                        thinking="".join(acc_thinking).strip(),
+                        sources=sources_payload,
+                        stats=stats_out,
+                        lang=lang,
                     )
             except Exception as exc:
                 self._sse_event("error", {"error": str(exc)})
@@ -1008,7 +1437,9 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
             user_content: str,
             image_data_url: str,
             think: bool,
-        ) -> None:
+            acc_content: list[str],
+            acc_thinking: list[str],
+        ) -> dict[str, Any]:
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for h in history[-8:]:
                 if h.get("role") in ("user", "assistant") and h.get("content"):
@@ -1038,6 +1469,9 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                 data=json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
             )
+            t0 = time.time()
+            chunk_count = 0
+            usage_tokens = 0
             with urllib.request.urlopen(req, timeout=180.0) as resp:
                 for raw in resp:
                     line = raw.decode("utf-8", errors="replace").strip()
@@ -1047,16 +1481,30 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                     if data_str == "[DONE]":
                         break
                     chunk = json.loads(data_str)
+                    if isinstance(chunk.get("usage"), dict):
+                        usage_tokens = int(chunk["usage"].get("completion_tokens", 0))
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if reasoning:
+                        chunk_count += 1
+                        acc_thinking.append(reasoning)
                         self._sse_event("thinking", {"text": reasoning})
                     content = delta.get("content")
                     if content:
+                        chunk_count += 1
+                        acc_content.append(content)
                         self._sse_event("content", {"text": content})
+            elapsed = max(0.05, time.time() - t0)
+            tokens = usage_tokens or chunk_count
+            return {
+                "tokens": tokens,
+                "elapsed_s": round(elapsed, 2),
+                "tps": round(tokens / elapsed, 1),
+                "backend": "NullMoth RTX 4060",
+            }
 
         def _stream_ollama(
             self,
@@ -1067,7 +1515,9 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
             image_data_url: str,
             think: bool,
             cpu_only: bool,
-        ) -> None:
+            acc_content: list[str],
+            acc_thinking: list[str],
+        ) -> dict[str, Any]:
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for h in history[-8:]:
                 if h.get("role") in ("user", "assistant") and h.get("content"):
@@ -1075,8 +1525,7 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
 
             user_msg: dict[str, Any] = {"role": "user", "content": user_content}
             if image_data_url:
-                b64 = image_data_url.split(",", 1)[-1]
-                user_msg["images"] = [b64]
+                user_msg["images"] = [image_data_url.split(",", 1)[-1]]
             messages.append(user_msg)
 
             opts: dict[str, Any] = {"num_ctx": 8192}
@@ -1109,6 +1558,9 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                 else:
                     raise RuntimeError(f"Ollama HTTP {err.code}: {body or err.reason}") from err
 
+            t0 = time.time()
+            eval_count = 0
+            eval_ns = 0
             with resp_ctx as resp:
                 for raw in resp:
                     line = raw.decode("utf-8", errors="replace").strip()
@@ -1119,11 +1571,25 @@ def make_handler(index: DocsIndex, runtime: RuntimeState):
                         raise RuntimeError(str(data["error"]))
                     msg = data.get("message") or {}
                     if msg.get("thinking"):
+                        acc_thinking.append(msg["thinking"])
                         self._sse_event("thinking", {"text": msg["thinking"]})
                     if msg.get("content"):
+                        acc_content.append(msg["content"])
                         self._sse_event("content", {"text": msg["content"]})
                     if data.get("done"):
+                        eval_count = int(data.get("eval_count") or 0)
+                        eval_ns = int(data.get("eval_duration") or 0)
                         break
+
+            elapsed = max(0.05, time.time() - t0)
+            tokens = eval_count or max(1, len("".join(acc_content + acc_thinking)) // 4)
+            tps = (eval_count / (eval_ns / 1e9)) if (eval_count > 0 and eval_ns > 0) else (tokens / elapsed)
+            return {
+                "tokens": tokens,
+                "elapsed_s": round(elapsed, 2),
+                "tps": round(tps, 1),
+                "backend": "Ollama (CPU)" if cpu_only else "Ollama",
+            }
 
     return Handler
 
@@ -1135,17 +1601,19 @@ def main() -> int:
     parser.add_argument("--models-dir", type=str, default=str(DEFAULT_MODELS_DIR))
     args = parser.parse_args()
 
-    index = DocsIndex(Path(args.db))
+    store = LocalStore(Path(args.db))
     runtime = RuntimeState(Path(args.models_dir))
+    downloader = ModelDownloader(Path(args.models_dir))
 
     def _cleanup(*_a: Any) -> None:
+        downloader.cancel()
         runtime.stop_llama_server()
-        index.close()
+        store.close()
 
     atexit.register(_cleanup)
     signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(index, runtime))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(store, runtime, downloader))
     print(f"Local AI backend listening on http://127.0.0.1:{args.port}", flush=True)
     try:
         server.serve_forever()
