@@ -47,36 +47,75 @@ DEFAULT_MODELS_DIR = DEFAULT_SUPPORT_DIR / "models"
 DEFAULT_SETTINGS_PATH = DEFAULT_SUPPORT_DIR / "settings.json"
 LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / "dev.quocanh.localai.plist"
 
+def _gguf_mirrors(repo: str, remote_name: str) -> list[str]:
+    return [
+        f"https://huggingface.co/{repo}/resolve/main/{remote_name}",
+        f"https://modelscope.cn/models/{repo}/resolve/master/{remote_name}",
+    ]
+
+
 MODEL_CATALOG = [
     {
         "id": "qwen3.5-4b",
         "name": "Qwen 3.5 4B",
-        "size_label": "~3.4 GB",
-        "description": "Recommended all-around on-device model for chat, writing, and screen scanning.",
+        "size_label": "~3.2 GB",
+        "description": "Best all-around balance at ~3 GB for chat, coding, and screen scanning (262K context).",
         "files": [
             {
                 "filename": "Qwen3.5-4B-Q4_K_M.gguf",
-                "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+                "urls": _gguf_mirrors("unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf"),
             },
             {
-                "filename": "mmproj-F16.gguf",
-                "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf",
+                "filename": "mmproj-Qwen3.5-4B-F16.gguf",
+                "urls": _gguf_mirrors("unsloth/Qwen3.5-4B-GGUF", "mmproj-F16.gguf"),
+            },
+        ],
+    },
+    {
+        "id": "gemma-4-e4b",
+        "name": "Gemma 4 E4B",
+        "size_label": "~5.6 GB",
+        "description": "Google's native multimodal 4.5B-effective model; great for writing, chat, and vision on 8 GB+ GPUs.",
+        "files": [
+            {
+                "filename": "gemma-4-E4B-it-Q4_K_M.gguf",
+                "urls": _gguf_mirrors("unsloth/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M.gguf"),
+            },
+            {
+                "filename": "mmproj-gemma-4-E4B-it-F16.gguf",
+                "urls": _gguf_mirrors("unsloth/gemma-4-E4B-it-GGUF", "mmproj-F16.gguf"),
+            },
+        ],
+    },
+    {
+        "id": "qwen3.5-9b",
+        "name": "Qwen 3.5 9B",
+        "size_label": "~6.2 GB",
+        "description": "Highest quality on 8 GB+ GPUs for dense document OCR, tables, coding, and reasoning.",
+        "files": [
+            {
+                "filename": "Qwen3.5-9B-Q4_K_M.gguf",
+                "urls": _gguf_mirrors("unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf"),
+            },
+            {
+                "filename": "mmproj-Qwen3.5-9B-F16.gguf",
+                "urls": _gguf_mirrors("unsloth/Qwen3.5-9B-GGUF", "mmproj-F16.gguf"),
             },
         ],
     },
     {
         "id": "qwen3.5-2b",
         "name": "Qwen 3.5 2B",
-        "size_label": "~2.0 GB",
-        "description": "Lighter, faster on-device model for quick replies and text scanning.",
+        "size_label": "~1.8 GB",
+        "description": "Lightest and fastest on-device model for quick replies and text scanning.",
         "files": [
             {
                 "filename": "Qwen3.5-2B-Q4_K_M.gguf",
-                "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+                "urls": _gguf_mirrors("unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf"),
             },
             {
                 "filename": "mmproj-Qwen3.5-2B-F16.gguf",
-                "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+                "urls": _gguf_mirrors("unsloth/Qwen3.5-2B-GGUF", "mmproj-F16.gguf"),
             },
         ],
     },
@@ -661,6 +700,38 @@ class ModelDownloader:
         threading.Thread(target=self._run, args=(entry,), daemon=True).start()
         return True, f"Started downloading {entry['name']}"
 
+    def _open_with_failover(self, urls: list[str], existing: int):
+        """Try primary URL (with optional HF_TOKEN), failing over cleanly on HTTP 429/errors."""
+        hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+        last_err: Exception | None = None
+        for url in urls:
+            for attempt_existing in ([existing, 0] if existing > 0 else [0]):
+                headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) LocalAI/2.2"}
+                if hf_token and "huggingface.co" in url:
+                    headers["Authorization"] = f"Bearer {hf_token}"
+                if attempt_existing > 0:
+                    headers["Range"] = f"bytes={attempt_existing}-"
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    resp = urllib.request.urlopen(req, timeout=60.0)
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ctype:
+                        resp.close()
+                        raise RuntimeError(f"Mirror returned HTML instead of binary ({url})")
+                    return resp, attempt_existing
+                except urllib.error.HTTPError as exc:
+                    last_err = exc
+                    if exc.code == 416 and attempt_existing > 0:
+                        continue
+                    # On 429 Too Many Requests or other HTTP errors, immediately try next mirror
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    break
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError("No download mirrors available")
+
     def _run(self, entry: dict[str, Any]) -> None:
         try:
             files = entry["files"]
@@ -674,11 +745,9 @@ class ModelDownloader:
                 if dest.exists() and dest.stat().st_size > 1024 * 1024:
                     continue
                 existing = part.stat().st_size if part.exists() else 0
-                headers = {"User-Agent": "LocalAI-macOS/2.0"}
-                if existing > 0:
-                    headers["Range"] = f"bytes={existing}-"
-                req = urllib.request.Request(f["url"], headers=headers)
-                with urllib.request.urlopen(req, timeout=60.0) as resp:
+                urls = list(f.get("urls") or ([f["url"]] if f.get("url") else []))
+                resp, existing = self._open_with_failover(urls, existing)
+                with resp:
                     status_code = getattr(resp, "status", 200)
                     if status_code == 200 and existing > 0:
                         existing = 0
