@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-2.0.0}"
 APP_NAME="Local AI.app"
 BUILD_DIR="$ROOT_DIR/build"
 DIST_DIR="$ROOT_DIR/dist"
@@ -17,12 +17,14 @@ rm -rf "$BUILD_DIR" "$DIST_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR" "$DMG_ROOT" "$DIST_DIR"
 
 echo "[1/5] Cross-compiling LocalAIShell.swift (x86_64 + arm64)..."
+SWIFT_FRAMEWORKS=(-framework Cocoa -framework WebKit -framework Carbon -framework Speech -framework AVFoundation)
+
 swiftc -O -swift-version 5 -target x86_64-apple-macosx14.0 \
-  -framework Cocoa -framework WebKit \
+  "${SWIFT_FRAMEWORKS[@]}" \
   "$ROOT_DIR/LocalAIShell.swift" -o "$BUILD_DIR/LocalAI-x86_64"
 
 swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 \
-  -framework Cocoa -framework WebKit \
+  "${SWIFT_FRAMEWORKS[@]}" \
   "$ROOT_DIR/LocalAIShell.swift" -o "$BUILD_DIR/LocalAI-arm64"
 
 lipo -create \
@@ -47,9 +49,11 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-echo "[3/5] Bundling backend, UI, scripts, and Info.plist..."
+echo "[3/5] Bundling backend, Cloud API client, UI, HUD, scripts, and Info.plist..."
 cp "$ROOT_DIR/backend.py" "$APP_DIR/Contents/Resources/backend.py"
+cp "$ROOT_DIR/cloud_client.py" "$APP_DIR/Contents/Resources/cloud_client.py"
 cp "$ROOT_DIR/ui.html" "$APP_DIR/Contents/Resources/ui.html"
+cp "$ROOT_DIR/hud.html" "$APP_DIR/Contents/Resources/hud.html"
 cp "$ROOT_DIR/download-qwen35-4b.sh" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
 chmod +x "$APP_DIR/Contents/Resources/backend.py" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
 
@@ -82,6 +86,91 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Local AI connects to your local llama-server or Ollama instance on 127.0.0.1.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Local AI uses the microphone for on-device voice dictation.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Local AI uses Apple on-device Speech Recognition to transcribe voice prompts.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>dev.quocanh.LocalAI</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>localai</string>
+      </array>
+    </dict>
+  </array>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Proofread (Replace)</string></dict>
+      <key>NSMessage</key><string>proofreadText</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Rewrite Clearly (Replace)</string></dict>
+      <key>NSMessage</key><string>rewriteText</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Make Concise (Replace)</string></dict>
+      <key>NSMessage</key><string>conciseText</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Translate EN↔VI (Replace)</string></dict>
+      <key>NSMessage</key><string>translateText</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
+      <key>NSReturnTypes</key><array><string>NSStringPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Summarize in HUD</string></dict>
+      <key>NSMessage</key><string>summarizeText</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Explain or Fix Code</string></dict>
+      <key>NSMessage</key><string>explainCodeText</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/OCR File to Clipboard</string></dict>
+      <key>NSMessage</key><string>ocrFiles</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Explain File in HUD</string></dict>
+      <key>NSMessage</key><string>explainFiles</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict><key>default</key><string>Local AI/Index Folder for Docs</string></dict>
+      <key>NSMessage</key><string>indexFolders</string>
+      <key>NSPortName</key><string>LocalAI</string>
+      <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

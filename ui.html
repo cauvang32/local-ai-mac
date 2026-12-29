@@ -341,8 +341,11 @@
         <option>Swift</option>
         <option>macOS / Shell</option>
       </select>
-      <select class="sel" id="backendSelect" title="Inference Backend">
-        <option value="auto">Auto (NullMoth :8080 / Ollama)</option>
+      <select class="sel" id="engineSelect" title="Local GPU vs 3rd-Party Cloud API">
+        <option value="">Local (NullMoth / Ollama)</option>
+      </select>
+      <select class="sel" id="backendSelect" title="Local Inference Backend">
+        <option value="auto">Auto (:8080 / Ollama)</option>
         <option value="llama-server">NullMoth llama-server (:8080)</option>
         <option value="ollama">Ollama (:11434)</option>
       </select>
@@ -373,6 +376,7 @@
         <button class="btn" onclick="document.getElementById('askFileInput').click()">Attach Image</button>
         <button class="btn" onclick="copyLastAnswer()">Copy Answer</button>
         <button class="btn" onclick="copyLastCode()">Copy Last Code</button>
+        <button class="btn" id="retryCloudBtn" onclick="retryLastWithCloud()">☁ Retry with Cloud</button>
         <button class="btn" onclick="exportCurrentChat()">Export .md</button>
       </div>
 
@@ -394,6 +398,7 @@
 
       <div class="composer">
         <textarea id="askInput" placeholder="Ask about Python, C++, Rust, Swift, macOS, or your indexed docs… (Enter to send, Shift+Enter newline)"></textarea>
+        <button class="btn" id="askMicBtn" onclick="toggleVoiceMic()" title="On-device Apple Speech Recognition">🎤</button>
         <button class="btn danger" id="askStopBtn" style="display:none" onclick="stopStream()">Stop</button>
         <button class="btn primary" id="askSendBtn" onclick="sendAsk()">Send</button>
       </div>
@@ -500,6 +505,69 @@
         <div class="card">
           <div class="card-hdr">
             <div>
+              <div class="card-title">3rd-Party Cloud APIs (Heavy Tasks)</div>
+              <div class="muted">Optional OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, Groq, or Custom OpenAI-compatible endpoints. Keys stay local (chmod 0600).</div>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px">
+            <select class="sel" id="cloudPresetSel" onchange="onCloudPresetChange()">
+              <option value="openai">OpenAI</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="groq">Groq</option>
+              <option value="custom">Custom OpenAI-Compatible</option>
+            </select>
+            <input class="sel" id="cloudNameInp" placeholder="Profile Name">
+            <input class="sel" id="cloudUrlInp" placeholder="Base URL">
+            <input class="sel" id="cloudModelInp" placeholder="Model ID">
+            <input class="sel" id="cloudKeyInp" type="password" placeholder="API Key (stored locally)">
+            <button class="btn primary" onclick="saveCloudProvider()">Save &amp; Set Default</button>
+          </div>
+          <div id="cloudProviderList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div>
+              <div class="card-title">macOS Tahoe Integration &amp; Power Automation</div>
+              <div class="muted">Apple Intelligence–style global shortcuts, right-click NSServices, URL schemes, and automatic GPU VRAM sleep.</div>
+            </div>
+          </div>
+          <div class="kv-row">
+            <div>
+              <div><b>Launch silently in Menu Bar at Login</b></div>
+              <div class="muted">Installs ~/Library/LaunchAgents/dev.quocanh.localai.plist (--background)</div>
+            </div>
+            <label class="switch-lbl"><input type="checkbox" id="launchLoginChk" onchange="toggleLaunchLogin()"><span>Enabled</span></label>
+          </div>
+          <div class="kv-row">
+            <div>
+              <div><b>Auto-Wake &amp; Idle Auto-Sleep (NullMoth RTX 4060)</b></div>
+              <div class="muted">Automatically starts llama-server on demand and frees VRAM after idle minutes (0 = never).</div>
+            </div>
+            <div class="toolbar">
+              <label class="switch-lbl"><input type="checkbox" id="autoWakeChk" checked><span>Auto-Wake</span></label>
+              <span class="muted">AC:</span><input class="sel" id="sleepAcInp" type="number" min="0" max="60" value="3" style="width:62px">
+              <span class="muted">Batt:</span><input class="sel" id="sleepBattInp" type="number" min="0" max="60" value="1" style="width:62px">
+              <button class="btn" onclick="savePowerSettings()">Save</button>
+            </div>
+          </div>
+          <div class="kv-row">
+            <div>
+              <div><b>Global Hotkeys &amp; System Hooks (No Accessibility Prompt)</b></div>
+              <div class="muted">
+                <code>⌘⌥Space</code> Floating Spotlight HUD · <code>⌘⇧⌥O</code> Headless Screen OCR · <code>⌘⇧⌥W</code> Writing Tools · <code>⌘⇧⌥E</code> Visual Intelligence<br>
+                Right-click text in any app → <b>Services → Local AI</b> (in-place Proofread/Rewrite/Concise/Translate) · Apple Shortcuts: <code>localai://ask?q=...</code>, <code>localai://ocr</code>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div>
               <div class="card-title">Local Knowledge Base (SQLite FTS5)</div>
               <div class="muted" id="docsStatsLine">0 folders · 0 files · 0 chunks</div>
             </div>
@@ -541,7 +609,11 @@ const OCR_PRESETS = {
 let conversations = [];
 let currentConvId = "";
 let chatHistory = [];
+let lastPromptText = "";
 let lastAnswerText = "";
+let defaultCloudId = "";
+let providerPresets = {};
+let voiceRecording = false;
 let askImageDataUrl = "";
 let ocrImageDataUrl = "";
 let ocrPdfDataUrl = "";
@@ -854,19 +926,21 @@ function copyLastCode() {
   copyText(m[m.length - 1][1].trim(), "Last code block copied");
 }
 
-async function sendAsk() {
+async function sendAsk(overridePrompt = null, forceProviderId = null) {
   if (activeAbort) return;
   const inp = document.getElementById("askInput");
-  const prompt = inp.value.trim();
+  const prompt = overridePrompt !== null ? overridePrompt.trim() : inp.value.trim();
   if (!prompt && !askImageDataUrl) return;
 
   const t = document.getElementById("transcript");
   if (t.querySelector(".welcome")) t.innerHTML = "";
   const userText = prompt || "Describe and explain this image.";
-  inp.value = "";
+  lastPromptText = userText;
+  if (overridePrompt === null) inp.value = "";
   const imgUrl = askImageDataUrl;
   clearAskImage();
 
+  const chosenProvider = forceProviderId !== null ? forceProviderId : document.getElementById("engineSelect").value;
   const uDiv = document.createElement("div");
   uDiv.className = "msg";
   uDiv.innerHTML = `<div class="msg-hdr user">You</div><div class="md-body"><p>${escapeHtml(userText)}</p></div>${imgUrl ? '<div class="muted">[Image attached]</div>' : ""}`;
@@ -874,7 +948,8 @@ async function sendAsk() {
 
   const aDiv = document.createElement("div");
   aDiv.className = "msg";
-  aDiv.innerHTML = `<div class="msg-hdr asst">Local AI</div><div class="msg-sources"></div><details class="msg-think" style="display:none"><summary>Reasoning</summary><pre></pre></details><div class="md-body"></div><div class="msg-stats"></div>`;
+  const hdrTitle = chosenProvider ? "☁ Cloud API" : "Local AI";
+  aDiv.innerHTML = `<div class="msg-hdr asst">${hdrTitle}</div><div class="msg-sources"></div><details class="msg-think" style="display:none"><summary>Reasoning</summary><pre></pre></details><div class="md-body"></div><div class="msg-stats"></div>`;
   t.appendChild(aDiv);
   t.scrollTop = t.scrollHeight;
 
@@ -893,6 +968,7 @@ async function sendAsk() {
     use_docs: document.getElementById("useDocsCheck").checked,
     think: document.getElementById("thinkCheck").checked,
     backend: document.getElementById("backendSelect").value,
+    provider_id: chosenProvider || "",
     model: document.getElementById("ollamaModelSelect").value || "qwen3.5:4b",
     cpu_only: document.getElementById("cpuOnlyCheck").checked,
     save_chat: true,
@@ -1027,6 +1103,7 @@ async function runOcr(prompt) {
   await streamSSE({
     prompt, image_data_url: ocrImageDataUrl, think: false, use_docs: false, save_chat: false,
     backend: document.getElementById("backendSelect").value,
+    provider_id: document.getElementById("engineSelect").value || "",
     model: document.getElementById("ollamaModelSelect").value || "qwen3.5:4b",
     cpu_only: document.getElementById("cpuOnlyCheck").checked
   }, (ev, data) => {
@@ -1254,6 +1331,51 @@ async function refreshStatus() {
     document.getElementById("docsStatsLine").textContent =
       `${ds.folders.length} folders · ${ds.file_count} files · ${ds.chunk_count} chunks · ${(ds.db_size_bytes/1024).toFixed(0)} KB`;
 
+    // Sync 3rd-party Cloud providers
+    providerPresets = st.provider_presets || providerPresets;
+    const engSel = document.getElementById("engineSelect");
+    const prevEng = engSel.value;
+    engSel.innerHTML = '<option value="">Local (NullMoth / Ollama)</option>';
+    defaultCloudId = "";
+    const pList = document.getElementById("cloudProviderList");
+    pList.innerHTML = "";
+    for (const p of st.providers || []) {
+      const o = document.createElement("option");
+      o.value = p.id;
+      o.textContent = `☁ ${p.name}`;
+      engSel.appendChild(o);
+      if (p.is_default || !defaultCloudId) defaultCloudId = p.id;
+
+      const row = document.createElement("div");
+      row.className = "kv-row";
+      row.innerHTML = `<div><b>${p.is_default ? "★ " : ""}${escapeHtml(p.name)}</b> <span class="muted">(${escapeHtml(p.model)})</span><div class="muted">${escapeHtml(p.base_url)} · Key: ${escapeHtml(p.api_key_masked || "none")}</div></div>`;
+      const acts = document.createElement("div");
+      acts.className = "toolbar";
+      const tBtn = document.createElement("button");
+      tBtn.className = "btn"; tBtn.textContent = "Test";
+      tBtn.onclick = () => testCloudProvider(p.id, p.name);
+      const dBtn = document.createElement("button");
+      dBtn.className = "btn"; dBtn.textContent = "Delete";
+      dBtn.onclick = () => deleteCloudProvider(p.id);
+      acts.appendChild(tBtn);
+      acts.appendChild(dBtn);
+      row.appendChild(acts);
+      pList.appendChild(row);
+    }
+    if ([...engSel.options].some(o => o.value === prevEng)) engSel.value = prevEng;
+    document.getElementById("retryCloudBtn").disabled = !defaultCloudId;
+
+    // Sync OS integration & power settings
+    const cfg = st.settings || {};
+    document.getElementById("launchLoginChk").checked = !!cfg.launch_at_login;
+    document.getElementById("autoWakeChk").checked = cfg.auto_wake !== false;
+    if (document.activeElement !== document.getElementById("sleepAcInp")) {
+      document.getElementById("sleepAcInp").value = cfg.idle_sleep_ac_min ?? 3;
+    }
+    if (document.activeElement !== document.getElementById("sleepBattInp")) {
+      document.getElementById("sleepBattInp").value = cfg.idle_sleep_batt_min ?? 1;
+    }
+
     const fl = document.getElementById("folderList");
     fl.innerHTML = "";
     for (const folder of ds.folders) {
@@ -1321,10 +1443,106 @@ document.getElementById("paletteInput").addEventListener("keydown", e => {
   else if (e.key === "Escape") { e.preventDefault(); togglePalette(); }
 });
 
-/* Globals exposed for Swift Menu Bar */
+/* Cloud Providers, Power, & Voice Helpers */
+function onCloudPresetChange() {
+  const k = document.getElementById("cloudPresetSel").value;
+  const info = (providerPresets && providerPresets[k]) || {
+    openai: {label: "OpenAI", base_url: "https://api.openai.com/v1", default_model: "gpt-4.1"},
+    gemini: {label: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", default_model: "gemini-2.5-pro"},
+    anthropic: {label: "Anthropic Claude", base_url: "https://api.anthropic.com/v1/messages", default_model: "claude-sonnet-4-5"},
+    openrouter: {label: "OpenRouter", base_url: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-sonnet-4.5"},
+    deepseek: {label: "DeepSeek", base_url: "https://api.deepseek.com/v1", default_model: "deepseek-reasoner"},
+    groq: {label: "Groq", base_url: "https://api.groq.com/openai/v1", default_model: "llama-3.3-70b-versatile"},
+    custom: {label: "Custom OpenAI", base_url: "http://127.0.0.1:8000/v1", default_model: "default"}
+  }[k];
+  if (!info) return;
+  document.getElementById("cloudNameInp").value = info.label;
+  document.getElementById("cloudUrlInp").value = info.base_url;
+  document.getElementById("cloudModelInp").value = info.default_model;
+}
+
+async function saveCloudProvider() {
+  const payload = {
+    preset: document.getElementById("cloudPresetSel").value,
+    name: document.getElementById("cloudNameInp").value.trim(),
+    base_url: document.getElementById("cloudUrlInp").value.trim(),
+    model: document.getElementById("cloudModelInp").value.trim(),
+    api_key: document.getElementById("cloudKeyInp").value.trim(),
+    set_default: true
+  };
+  if (!payload.base_url || !payload.model) { toast("Base URL & Model required"); return; }
+  await fetch("/api/providers", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+  });
+  document.getElementById("cloudKeyInp").value = "";
+  toast("Saved 3rd-party Cloud API");
+  refreshStatus();
+}
+
+async function testCloudProvider(pid, name) {
+  toast(`Testing ${name}…`);
+  const r = await fetch(`/api/providers/${pid}/test`, {method: "POST"}).then(x => x.json());
+  toast(r.ok ? `${name}: ${r.message}` : `Failed: ${r.message}`);
+}
+
+async function deleteCloudProvider(pid) {
+  await fetch(`/api/providers/${pid}`, {method: "DELETE"});
+  toast("Removed provider");
+  refreshStatus();
+}
+
+function retryLastWithCloud() {
+  if (!defaultCloudId) { toast("Configure a 3rd-party Cloud API in Docs & Models first"); return; }
+  if (!lastPromptText) { toast("Send a question first"); return; }
+  sendAsk(lastPromptText, defaultCloudId);
+}
+
+async function toggleLaunchLogin() {
+  const enabled = document.getElementById("launchLoginChk").checked;
+  const r = await fetch("/api/system/launch-agent", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled})
+  }).then(x => x.json());
+  toast(r.message || (r.ok ? "Updated" : "Failed"));
+}
+
+async function savePowerSettings() {
+  const payload = {
+    auto_wake: document.getElementById("autoWakeChk").checked,
+    idle_sleep_ac_min: parseInt(document.getElementById("sleepAcInp").value || "3", 10),
+    idle_sleep_batt_min: parseInt(document.getElementById("sleepBattInp").value || "1", 10)
+  };
+  await fetch("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+  });
+  toast("Saved power & auto-sleep settings");
+}
+
+function toggleVoiceMic() {
+  voiceRecording = !voiceRecording;
+  document.getElementById("askMicBtn").classList.toggle("danger", voiceRecording);
+  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) {
+    window.webkit.messageHandlers.localai.postMessage({action: voiceRecording ? "voiceStart" : "voiceStop"});
+  } else {
+    toast("On-device Speech works inside the native macOS Local AI.app");
+    voiceRecording = false;
+    document.getElementById("askMicBtn").classList.remove("danger");
+  }
+}
+
+window.onVoiceTranscript = function(text, isFinal) {
+  if (text) document.getElementById("askInput").value = text;
+  if (isFinal) {
+    voiceRecording = false;
+    document.getElementById("askMicBtn").classList.remove("danger");
+  }
+};
+
+/* Globals exposed for Swift Menu Bar & URL Scheme */
 window.quickScreenOcr = snapMacScreen;
 window.newChat = newChat;
 window.togglePalette = togglePalette;
+window.switchTab = switchTab;
+onCloudPresetChange();
 
 /* Input & Shortcuts */
 document.getElementById("askInput").addEventListener("keydown", e => {

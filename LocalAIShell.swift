@@ -1,25 +1,146 @@
 import Cocoa
 import WebKit
 import Foundation
+import Carbon
+import Speech
+import AVFoundation
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate {
+private let kHotKeySignature: OSType = 0x4C414932 // 'LAI2'
+private let kHotKeyQuickHUD: UInt32 = 1
+private let kHotKeyHeadlessOCR: UInt32 = 2
+private let kHotKeyWritingTools: UInt32 = 3
+private let kHotKeyVisualIntel: UInt32 = 4
+
+final class ServiceProvider: NSObject {
+    weak var delegate: AppDelegate?
+
+    init(delegate: AppDelegate) {
+        self.delegate = delegate
+    }
+
+    private func runTransform(mode: String, pboard: NSPasteboard, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        guard let text = pboard.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            error.pointee = "No text selected." as NSString
+            return
+        }
+        guard let result = delegate?.syncTransform(mode: mode, text: text) else {
+            error.pointee = "Local AI backend unavailable or failed." as NSString
+            return
+        }
+        pboard.clearContents()
+        pboard.setString(result, forType: .string)
+    }
+
+    @objc func proofreadText(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        runTransform(mode: "proofread", pboard: pboard, error: error)
+    }
+
+    @objc func rewriteText(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        runTransform(mode: "rewrite", pboard: pboard, error: error)
+    }
+
+    @objc func conciseText(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        runTransform(mode: "concise", pboard: pboard, error: error)
+    }
+
+    @objc func translateText(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        runTransform(mode: "translate", pboard: pboard, error: error)
+    }
+
+    @objc func summarizeText(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        if let text = pboard.string(forType: .string), !text.isEmpty {
+            DispatchQueue.main.async {
+                self.delegate?.openHud(payload: ["mode": "inspect", "text": text, "tool": "summarize", "auto_run": true])
+            }
+        }
+    }
+
+    @objc func explainCodeText(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        if let text = pboard.string(forType: .string), !text.isEmpty {
+            DispatchQueue.main.async {
+                self.delegate?.openHud(payload: ["mode": "inspect", "text": text, "tool": "explain", "auto_run": true])
+            }
+        }
+    }
+
+    private func extractFilePaths(_ pboard: NSPasteboard) -> [String] {
+        if let urls = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            return urls.map { $0.path }
+        }
+        if let list = pboard.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String] {
+            return list
+        }
+        return []
+    }
+
+    @objc func ocrFiles(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        if let first = extractFilePaths(pboard).first {
+            delegate?.postBackendAsync(path: "/api/capture/file-ocr", body: ["path": first])
+        }
+    }
+
+    @objc func explainFiles(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        if let first = extractFilePaths(pboard).first {
+            delegate?.openFileInHud(filePath: first)
+        }
+    }
+
+    @objc func indexFolders(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        for path in extractFilePaths(pboard) {
+            var isDir: ObjCBool = false
+            let target = (FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue)
+                ? path
+                : (path as NSString).deletingLastPathComponent
+            delegate?.postBackendAsync(path: "/api/docs/add-folder", body: ["path": target])
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var webView: WKWebView!
+    var hudPanel: NSPanel!
+    var hudWebView: WKWebView!
     var statusItem: NSStatusItem!
     var pinMenuItem: NSMenuItem!
+    var serviceProvider: ServiceProvider!
     var backendProcess: Process?
     var isPinned = false
     let port = 11435
 
+    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var hotKeyHandler: EventHandlerRef?
+
+    // Native Apple Speech Recognition
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private weak var voiceTargetWebView: WKWebView?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let startHidden = CommandLine.arguments.contains("--background")
         setupMenus()
         setupStatusBar()
         startBackend()
-        setupWindow()
+        setupMainWindow(showImmediately: !startHidden)
+        setupHudPanel()
+        registerGlobalHotkeys()
+
+        serviceProvider = ServiceProvider(delegate: self)
+        NSApplication.shared.servicesProvider = serviceProvider
+        NSUpdateDynamicServices()
+
         waitAndLoadBackend(retries: 35)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopVoiceRecognition()
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        if let h = hotKeyHandler {
+            RemoveEventHandler(h)
+        }
         if let proc = backendProcess, proc.isRunning {
             proc.terminate()
         }
@@ -41,6 +162,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         return false
     }
 
+    // Handle localai:// URL scheme for Apple Shortcuts, Spotlight, & CLI
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first, url.scheme?.lowercased() == "localai" else { return }
+        let host = (url.host ?? "").lowercased()
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let q = comps?.queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+
+        switch host {
+        case "hud":
+            openHud(payload: ["mode": "ask", "prompt": q, "auto_run": !q.isEmpty])
+        case "ocr":
+            triggerHeadlessOcr()
+        case "writing-tools":
+            triggerWritingToolsHud()
+        case "visual":
+            triggerVisualIntelligence()
+        case "docs":
+            showMainWindow()
+            webView.evaluateJavaScript("window.switchTab && window.switchTab('docs')", completionHandler: nil)
+        default:
+            openHud(payload: ["mode": "ask", "prompt": q, "auto_run": !q.isEmpty])
+        }
+    }
+
+    // MARK: - Global Carbon Hotkeys (Zero Accessibility Prompt!)
+    private func registerGlobalHotkeys() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { (_nextHandler, event, userData) -> OSStatus in
+                guard let event = event, let userData = userData else { return noErr }
+                var hkID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                guard status == noErr, hkID.signature == kHotKeySignature else { return noErr }
+                let appDel = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    appDel.handleGlobalHotKey(id: hkID.id)
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            selfPtr,
+            &hotKeyHandler
+        )
+
+        let specs: [(UInt32, UInt32, UInt32)] = [
+            (kHotKeyQuickHUD, UInt32(kVK_Space), UInt32(cmdKey | optionKey)),
+            (kHotKeyHeadlessOCR, UInt32(kVK_ANSI_O), UInt32(cmdKey | shiftKey | optionKey)),
+            (kHotKeyWritingTools, UInt32(kVK_ANSI_W), UInt32(cmdKey | shiftKey | optionKey)),
+            (kHotKeyVisualIntel, UInt32(kVK_ANSI_E), UInt32(cmdKey | shiftKey | optionKey)),
+        ]
+        for (id, keyCode, mods) in specs {
+            var hkID = EventHotKeyID(signature: kHotKeySignature, id: id)
+            var ref: EventHotKeyRef?
+            let st = RegisterEventHotKey(keyCode, mods, hkID, GetApplicationEventTarget(), 0, &ref)
+            if st == noErr, let r = ref {
+                hotKeyRefs.append(r)
+            }
+        }
+    }
+
+    private func handleGlobalHotKey(id: UInt32) {
+        switch id {
+        case kHotKeyQuickHUD:
+            toggleHud()
+        case kHotKeyHeadlessOCR:
+            triggerHeadlessOcr()
+        case kHotKeyWritingTools:
+            triggerWritingToolsHud()
+        case kHotKeyVisualIntel:
+            triggerVisualIntelligence()
+        default:
+            break
+        }
+    }
+
+    // MARK: - Status Bar & Menus
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
@@ -50,16 +261,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             } else {
                 btn.title = "AI"
             }
-            btn.toolTip = "Local AI (NullMoth RTX 4060)"
+            btn.toolTip = "Local AI (NullMoth RTX 4060 + Cloud)"
         }
 
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Show / Hide Local AI", action: #selector(toggleWindow), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Quick Screen OCR", action: #selector(triggerQuickOcr), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "New Chat", action: #selector(triggerNewChat), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Quick Ask HUD (⌘⌥Space)", action: #selector(toggleHud), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Instant Screen OCR (⌘⇧⌥O)", action: #selector(triggerHeadlessOcr), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Writing Tools (⌘⇧⌥W)", action: #selector(triggerWritingToolsHud), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Ask About Screen (⌘⇧⌥E)", action: #selector(triggerVisualIntelligence), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
-
-        pinMenuItem = NSMenuItem(title: "Pin Window on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "")
+        menu.addItem(NSMenuItem(title: "Open Full Local AI", action: #selector(showMainWindowObjc), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "New Chat", action: #selector(triggerNewChat), keyEquivalent: ""))
+        pinMenuItem = NSMenuItem(title: "Pin Main Window on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "")
         menu.addItem(pinMenuItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Local AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -68,8 +281,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     private func setupMenus() {
         let mainMenu = NSMenu()
-
-        // App menu
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
@@ -78,7 +289,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         appMenu.addItem(NSMenuItem(title: "Quit Local AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
 
-        // File / Actions menu
         let fileItem = NSMenuItem()
         mainMenu.addItem(fileItem)
         let fileMenu = NSMenu(title: "Actions")
@@ -90,7 +300,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         fileMenu.addItem(NSMenuItem(title: "Pin Window on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "p"))
         fileItem.submenu = fileMenu
 
-        // Standard Edit menu so Cmd+C / Cmd+V / Cmd+X / Cmd+A work in WKWebView
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
@@ -106,29 +315,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         NSApp.mainMenu = mainMenu
     }
 
-    private func startBackend() {
-        guard let resDir = Bundle.main.resourcePath else { return }
-        let backendPath = (resDir as NSString).appendingPathComponent("backend.py")
-        guard FileManager.default.fileExists(atPath: backendPath) else { return }
-
-        let pythonCandidates = [
-            "/opt/homebrew/bin/python3",
-            "/usr/local/bin/python3",
-            "/usr/bin/python3",
-        ]
-        let pythonBin = pythonCandidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pythonBin)
-        proc.arguments = [backendPath, "--port", "\(port)"]
-        try? proc.run()
-        backendProcess = proc
+    // MARK: - Windows & Liquid Glass Backdrop
+    private func makeBackdrop(frame: NSRect) -> NSView {
+        if let glassType = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+            let glass = glassType.init(frame: frame)
+            glass.autoresizingMask = [.width, .height]
+            return glass
+        }
+        let effect = NSVisualEffectView(frame: frame)
+        effect.autoresizingMask = [.width, .height]
+        effect.material = .underWindowBackground
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        return effect
     }
 
-    private func setupWindow() {
-        let initialRect = NSRect(x: 0, y: 0, width: 1120, height: 760)
+    private func makeWebView(frame: NSRect) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(self, name: "localai")
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let wv = WKWebView(frame: frame, configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.uiDelegate = self
+        wv.setValue(false, forKey: "drawsBackground")
+        return wv
+    }
+
+    private func setupMainWindow(showImmediately: Bool) {
+        let rect = NSRect(x: 0, y: 0, width: 1120, height: 760)
         window = NSWindow(
-            contentRect: initialRect,
+            contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -140,42 +356,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         window.minSize = NSSize(width: 820, height: 560)
         window.delegate = self
 
-        let container = NSView(frame: initialRect)
+        let container = NSView(frame: rect)
         container.autoresizingMask = [.width, .height]
+        container.addSubview(makeBackdrop(frame: container.bounds))
 
-        // Native macOS Tahoe Liquid Glass when available, NSVisualEffectView fallback on macOS 14/15
-        if let glassType = NSClassFromString("NSGlassEffectView") as? NSView.Type {
-            let glass = glassType.init(frame: container.bounds)
-            glass.autoresizingMask = [.width, .height]
-            container.addSubview(glass)
-        } else {
-            let effect = NSVisualEffectView(frame: container.bounds)
-            effect.autoresizingMask = [.width, .height]
-            effect.material = .underWindowBackground
-            effect.blendingMode = .behindWindow
-            effect.state = .active
-            container.addSubview(effect)
-        }
-
-        let config = WKWebViewConfiguration()
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        webView = WKWebView(frame: container.bounds, configuration: config)
-        webView.autoresizingMask = [.width, .height]
-        webView.uiDelegate = self
-        webView.setValue(false, forKey: "drawsBackground")
+        webView = makeWebView(frame: container.bounds)
         webView.loadHTMLString(
             """
             <html><body style="font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#8e8e93;background:transparent;">
-            <div>Starting Local AI (NullMoth RTX 4060)…</div>
+            <div>Starting Local AI (NullMoth RTX 4060 + Cloud)…</div>
             </body></html>
             """,
             baseURL: nil
         )
         container.addSubview(webView)
-
         window.contentView = container
         window.center()
-        window.makeKeyAndOrderFront(nil)
+        if showImmediately {
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func setupHudPanel() {
+        let rect = NSRect(x: 0, y: 0, width: 680, height: 460)
+        hudPanel = NSPanel(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        hudPanel.title = "Local AI HUD"
+        hudPanel.titleVisibility = .hidden
+        hudPanel.titlebarAppearsTransparent = true
+        hudPanel.isFloatingPanel = true
+        hudPanel.level = .floating
+        hudPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        hudPanel.isReleasedWhenClosed = false
+        hudPanel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        hudPanel.standardWindowButton(.zoomButton)?.isHidden = true
+        hudPanel.delegate = self
+
+        let container = NSView(frame: rect)
+        container.autoresizingMask = [.width, .height]
+        container.addSubview(makeBackdrop(frame: container.bounds))
+
+        hudWebView = makeWebView(frame: container.bounds)
+        container.addSubview(hudWebView)
+        hudPanel.contentView = container
+        hudPanel.center()
+    }
+
+    // MARK: - Backend Lifecycle & Bridge Helpers
+    private func startBackend() {
+        guard let resDir = Bundle.main.resourcePath else { return }
+        let backendPath = (resDir as NSString).appendingPathComponent("backend.py")
+        guard FileManager.default.fileExists(atPath: backendPath) else { return }
+
+        let pythonCandidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        let pythonBin = pythonCandidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonBin)
+        proc.arguments = [backendPath, "--port", "\(port)"]
+        try? proc.run()
+        backendProcess = proc
     }
 
     private func waitAndLoadBackend(retries: Int) {
@@ -185,6 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             if let http = response as? HTTPURLResponse, http.statusCode == 200 {
                 DispatchQueue.main.async {
                     self.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/")!))
+                    self.hudWebView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/hud")!))
                 }
             } else if retries > 0 {
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
@@ -194,21 +439,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         }.resume()
     }
 
-    private func showMainWindow() {
+    func syncTransform(mode: String, text: String) -> String? {
+        let url = URL(string: "http://127.0.0.1:\(port)/api/transform")!
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 90
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["mode": mode, "text": text])
+
+        let sem = DispatchSemaphore(value: 0)
+        var out: String?
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = obj["ok"] as? Bool, ok,
+               let result = obj["result"] as? String {
+                out = result
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 92)
+        return out
+    }
+
+    func postBackendAsync(path: String, body: [String: Any]) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
+    func openFileInHud(filePath: String) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/capture/read-file") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": filePath])
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ok = obj["ok"] as? Bool, ok,
+                  let content = obj["content"] as? String else { return }
+            let name = (obj["name"] as? String) ?? "File"
+            DispatchQueue.main.async {
+                self?.openHud(payload: [
+                    "mode": "inspect",
+                    "prompt": "Explain and summarize \(name):",
+                    "text": content,
+                    "auto_run": true,
+                ])
+            }
+        }.resume()
+    }
+
+    // MARK: - Window & HUD Actions
+    func showMainWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func hideMainWindow() {
-        window.orderOut(nil)
+    @objc private func showMainWindowObjc() { showMainWindow() }
+    @objc private func hideMainWindow() { window.orderOut(nil) }
+
+    func openHud(payload: [String: Any]) {
+        hudPanel.center()
+        hudPanel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            hudWebView.evaluateJavaScript("window.hudLoad && window.hudLoad(\(jsonStr))", completionHandler: nil)
+        }
     }
 
-    @objc private func toggleWindow() {
-        if window.isVisible && NSApp.isActive {
-            window.orderOut(nil)
+    @objc func toggleHud() {
+        if hudPanel.isVisible {
+            hudPanel.orderOut(nil)
         } else {
-            showMainWindow()
+            openHud(payload: ["mode": "ask"])
         }
+    }
+
+    @objc func triggerHeadlessOcr() {
+        postBackendAsync(path: "/api/capture/headless-ocr", body: [:])
+    }
+
+    @objc func triggerWritingToolsHud() {
+        let clip = NSPasteboard.general.string(forType: .string) ?? ""
+        openHud(payload: ["mode": "writing", "text": clip])
+    }
+
+    @objc func triggerVisualIntelligence() {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/capture/screen") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ok = obj["ok"] as? Bool, ok,
+                  let dataUrl = obj["data_url"] as? String else { return }
+            DispatchQueue.main.async {
+                self?.openHud(payload: [
+                    "mode": "visual",
+                    "image_data_url": dataUrl,
+                    "prompt": "Explain what is on my screen and help me with it.",
+                    "auto_run": false,
+                ])
+            }
+        }.resume()
     }
 
     @objc private func toggleAlwaysOnTop() {
@@ -230,6 +569,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     @objc private func triggerPalette() {
         showMainWindow()
         webView.evaluateJavaScript("window.togglePalette && window.togglePalette()", completionHandler: nil)
+    }
+
+    // MARK: - JS Bridge (WKScriptMessageHandler) + Native On-Device Voice
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any],
+              let action = dict["action"] as? String else { return }
+        switch action {
+        case "hideHud":
+            hudPanel.orderOut(nil)
+        case "openMain":
+            hudPanel.orderOut(nil)
+            showMainWindow()
+        case "voiceStart":
+            voiceTargetWebView = message.webView
+            startVoiceRecognition()
+        case "voiceStop":
+            stopVoiceRecognition()
+        default:
+            break
+        }
+    }
+
+    private func startVoiceRecognition() {
+        stopVoiceRecognition()
+        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
+            guard let self = self, auth == .authorized else { return }
+            DispatchQueue.main.async {
+                guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else { return }
+                let req = SFSpeechAudioBufferRecognitionRequest()
+                req.shouldReportPartialResults = true
+                if recognizer.supportsOnDeviceRecognition {
+                    req.requiresOnDeviceRecognition = true
+                }
+                self.recognitionRequest = req
+
+                let inputNode = self.audioEngine.inputNode
+                let format = inputNode.outputFormat(forBus: 0)
+                inputNode.removeTap(onBus: 0)
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                    req.append(buffer)
+                }
+                self.audioEngine.prepare()
+                try? self.audioEngine.start()
+
+                self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
+                    guard let self = self else { return }
+                    if let res = result {
+                        let txt = res.bestTranscription.formattedString
+                        if let encoded = try? JSONSerialization.data(withJSONObject: [txt]),
+                           let arrStr = String(data: encoded, encoding: .utf8) {
+                            let isFinal = res.isFinal ? "true" : "false"
+                            DispatchQueue.main.async {
+                                self.voiceTargetWebView?.evaluateJavaScript(
+                                    "window.onVoiceTranscript && window.onVoiceTranscript((\(arrStr))[0], \(isFinal))",
+                                    completionHandler: nil
+                                )
+                            }
+                        }
+                        if res.isFinal {
+                            self.stopVoiceRecognition()
+                        }
+                    } else if error != nil {
+                        self.stopVoiceRecognition()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopVoiceRecognition() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
     }
 
     func webView(

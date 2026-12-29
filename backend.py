@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency local HTTP backend for Local AI on macOS Tahoe + NullMoth."""
+"""Zero-dependency local HTTP backend for Local AI on macOS Tahoe + NullMoth + 3rd-Party Cloud APIs."""
 
 from __future__ import annotations
 
@@ -27,6 +27,11 @@ from pathlib import Path
 from typing import Any
 
 APP_DIR = Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import cloud_client
+
 DEFAULT_PORT = 11435
 DEFAULT_LLAMA_HOST = "http://127.0.0.1:8080"
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
@@ -38,6 +43,8 @@ else:
 
 DEFAULT_DB_PATH = DEFAULT_SUPPORT_DIR / "docs.db"
 DEFAULT_MODELS_DIR = DEFAULT_SUPPORT_DIR / "models"
+DEFAULT_SETTINGS_PATH = DEFAULT_SUPPORT_DIR / "settings.json"
+LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / "dev.quocanh.localai.plist"
 
 MODEL_CATALOG = [
     {
@@ -87,7 +94,7 @@ IGNORED_DIRS = {
 
 LANGUAGE_PROMPTS = {
     "General": (
-        "You are a concise, accurate local AI assistant running offline. "
+        "You are a concise, accurate AI assistant. "
         "Give direct, practical answers with clean code examples when relevant."
     ),
     "Python": (
@@ -112,6 +119,112 @@ LANGUAGE_PROMPTS = {
     ),
 }
 
+TRANSFORM_PROMPTS = {
+    "proofread": "Fix grammar, spelling, and punctuation only. Preserve tone and meaning. Output ONLY the corrected text:\n\n",
+    "rewrite": "Rewrite this clearly, naturally, and professionally. Output ONLY the rewritten text:\n\n",
+    "concise": "Make this shorter and clearer while keeping all key facts. Output ONLY the shortened text:\n\n",
+    "translate": "Translate cleanly between English and Vietnamese (English->Vietnamese or Vietnamese->English, keeping technical terms accurate). Output ONLY the translation:\n\n",
+    "summarize": "Summarize the key points in concise bullet points:\n\n",
+    "explain": "Explain clearly what this code or text does and highlight any bugs or fixes:\n\n",
+}
+
+
+class SettingsStore:
+    def __init__(self, path: Path = DEFAULT_SETTINGS_PATH) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def get(self) -> dict[str, Any]:
+        defaults: dict[str, Any] = {
+            "idle_sleep_ac_min": 3,
+            "idle_sleep_batt_min": 1,
+            "auto_wake": True,
+            "default_engine": "local",
+        }
+        with self._lock:
+            if self.path.exists():
+                try:
+                    data = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        defaults.update(data)
+                except Exception:
+                    pass
+        defaults["launch_at_login"] = LAUNCH_AGENT_PATH.exists()
+        return defaults
+
+    def update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get()
+        for k in ("idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "default_engine"):
+            if k in patch:
+                cur[k] = patch[k]
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps({k: v for k, v in cur.items() if k != "launch_at_login"}, indent=2),
+                encoding="utf-8",
+            )
+        return self.get()
+
+
+def toggle_launch_agent(enabled: bool) -> tuple[bool, str]:
+    if sys.platform != "darwin":
+        return False, "LaunchAgent is only available on macOS."
+    if not enabled:
+        if LAUNCH_AGENT_PATH.exists():
+            LAUNCH_AGENT_PATH.unlink()
+        return True, "Launch at Login disabled"
+
+    app_exec = Path("/Applications/Local AI.app/Contents/MacOS/LocalAI")
+    if not app_exec.exists():
+        app_exec = Path.home() / "Applications" / "Local AI.app" / "Contents" / "MacOS" / "LocalAI"
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.quocanh.localai</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{app_exec}</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+"""
+    LAUNCH_AGENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCH_AGENT_PATH.write_text(plist, encoding="utf-8")
+    return True, "Launch at Login enabled (starts silently in Menu Bar)"
+
+
+def notify_macos(title: str, body: str) -> None:
+    if sys.platform != "darwin":
+        return
+    t = title.replace('"', '\\"')
+    b = body.replace('"', '\\"').replace("\n", " ")[:180]
+    subprocess.run(
+        ["osascript", "-e", f'display notification "{b}" with title "{t}"'],
+        capture_output=True, timeout=3.0, check=False,
+    )
+
+
+def copy_to_clipboard(text: str) -> bool:
+    if not text:
+        return False
+    if sys.platform == "darwin" and shutil.which("pbcopy"):
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3.0, check=False)
+        return True
+    if shutil.which("wl-copy"):
+        proc = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.close()
+        return True
+    return False
+
 
 class LocalStore:
     """Thread-safe SQLite FTS5 docs index + conversation history store."""
@@ -120,6 +233,7 @@ class LocalStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._last_refresh_ts = 0.0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -156,28 +270,18 @@ class LocalStore:
                 CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_path);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                    file_path,
-                    content,
-                    content='chunks',
-                    content_rowid='id',
-                    tokenize='porter unicode61'
+                    file_path, content, content='chunks', content_rowid='id', tokenize='porter unicode61'
                 );
 
                 CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-                    INSERT INTO chunks_fts(rowid, file_path, content)
-                    VALUES (new.id, new.file_path, new.content);
+                    INSERT INTO chunks_fts(rowid, file_path, content) VALUES (new.id, new.file_path, new.content);
                 END;
-
                 CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-                    INSERT INTO chunks_fts(chunks_fts, rowid, file_path, content)
-                    VALUES ('delete', old.id, old.file_path, old.content);
+                    INSERT INTO chunks_fts(chunks_fts, rowid, file_path, content) VALUES ('delete', old.id, old.file_path, old.content);
                 END;
-
                 CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-                    INSERT INTO chunks_fts(chunks_fts, rowid, file_path, content)
-                    VALUES ('delete', old.id, old.file_path, old.content);
-                    INSERT INTO chunks_fts(rowid, file_path, content)
-                    VALUES (new.id, new.file_path, new.content);
+                    INSERT INTO chunks_fts(chunks_fts, rowid, file_path, content) VALUES ('delete', old.id, old.file_path, old.content);
+                    INSERT INTO chunks_fts(rowid, file_path, content) VALUES (new.id, new.file_path, new.content);
                 END;
 
                 CREATE TABLE IF NOT EXISTS conversations (
@@ -207,7 +311,6 @@ class LocalStore:
         with self._lock:
             self._conn.close()
 
-    # ---- Conversations ----
     def list_conversations(self, limit: int = 80) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -239,21 +342,19 @@ class LocalStore:
                 "FROM messages WHERE conv_id = ? ORDER BY id ASC",
                 (conv_id,),
             ).fetchall()
-            out_msgs = []
-            for m in msgs:
-                out_msgs.append(
-                    {
-                        "id": m["id"],
-                        "role": m["role"],
-                        "content": m["content"],
-                        "thinking": m["thinking"],
-                        "sources": json.loads(m["sources_json"] or "[]"),
-                        "stats": json.loads(m["stats_json"] or "{}"),
-                        "created_at": m["created_at"],
-                    }
-                )
             d = dict(conv)
-            d["messages"] = out_msgs
+            d["messages"] = [
+                {
+                    "id": m["id"],
+                    "role": m["role"],
+                    "content": m["content"],
+                    "thinking": m["thinking"],
+                    "sources": json.loads(m["sources_json"] or "[]"),
+                    "stats": json.loads(m["stats_json"] or "{}"),
+                    "created_at": m["created_at"],
+                }
+                for m in msgs
+            ]
             return d
 
     def rename_conversation(self, conv_id: str, title: str) -> bool:
@@ -293,7 +394,6 @@ class LocalStore:
                     (conv_id, title, lang, now),
                 )
             else:
-                # Auto-name untitled chats from first user message
                 if exists["title"] == "New Chat" and role == "user" and content.strip():
                     new_title = content.strip().splitlines()[0][:48]
                     self._conn.execute(
@@ -301,24 +401,11 @@ class LocalStore:
                         (new_title, lang, now, conv_id),
                     )
                 else:
-                    self._conn.execute(
-                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                        (now, conv_id),
-                    )
+                    self._conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conv_id))
             self._conn.execute(
-                """
-                INSERT INTO messages(conv_id, role, content, thinking, sources_json, stats_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    conv_id,
-                    role,
-                    content,
-                    thinking,
-                    json.dumps(sources or []),
-                    json.dumps(stats or {}),
-                    now,
-                ),
+                "INSERT INTO messages(conv_id, role, content, thinking, sources_json, stats_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (conv_id, role, content, thinking, json.dumps(sources or []), json.dumps(stats or {}), now),
             )
             self._conn.commit()
 
@@ -332,8 +419,7 @@ class LocalStore:
             lines.append(f"## {who}")
             if m.get("sources"):
                 cites = ", ".join(
-                    f"{Path(s['file_path']).name}:{s['start_line']}-{s['end_line']}"
-                    for s in m["sources"]
+                    f"{Path(s['file_path']).name}:{s['start_line']}-{s['end_line']}" for s in m["sources"]
                 )
                 lines.append(f"*Sources: {cites}*")
             lines.append("")
@@ -341,7 +427,6 @@ class LocalStore:
             lines.append("")
         return "\n".join(lines)
 
-    # ---- Docs FTS5 ----
     def list_folders(self) -> list[str]:
         with self._lock:
             rows = self._conn.execute("SELECT path FROM folders ORDER BY added_at ASC").fetchall()
@@ -350,10 +435,7 @@ class LocalStore:
     def add_folder(self, folder_path: str) -> str:
         resolved = str(Path(folder_path).expanduser().resolve())
         with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO folders(path, added_at) VALUES (?, ?)",
-                (resolved, time.time()),
-            )
+            self._conn.execute("INSERT OR IGNORE INTO folders(path, added_at) VALUES (?, ?)", (resolved, time.time()))
             self._conn.commit()
         return resolved
 
@@ -370,29 +452,20 @@ class LocalStore:
     @staticmethod
     def _extract_text(file_path: Path) -> str:
         ext = file_path.suffix.lower()
-        if ext == ".pdf":
-            if shutil.which("pdftotext"):
-                try:
-                    res = subprocess.run(
-                        ["pdftotext", "-layout", str(file_path), "-"],
-                        capture_output=True, timeout=30, check=False,
-                    )
-                    if res.returncode == 0:
-                        return res.stdout.decode("utf-8", errors="replace")
-                except Exception:
-                    return ""
-            return ""
-        if ext in (".rtf", ".docx", ".doc") and shutil.which("textutil"):
+        if ext == ".pdf" and shutil.which("pdftotext"):
             try:
-                res = subprocess.run(
-                    ["textutil", "-convert", "txt", "-stdout", str(file_path)],
-                    capture_output=True, timeout=30, check=False,
-                )
+                res = subprocess.run(["pdftotext", "-layout", str(file_path), "-"], capture_output=True, timeout=30)
                 if res.returncode == 0:
                     return res.stdout.decode("utf-8", errors="replace")
             except Exception:
                 return ""
-            return ""
+        if ext in (".rtf", ".docx", ".doc") and shutil.which("textutil"):
+            try:
+                res = subprocess.run(["textutil", "-convert", "txt", "-stdout", str(file_path)], capture_output=True, timeout=30)
+                if res.returncode == 0:
+                    return res.stdout.decode("utf-8", errors="replace")
+            except Exception:
+                return ""
         try:
             raw = file_path.read_bytes()
         except Exception:
@@ -402,9 +475,7 @@ class LocalStore:
         return raw.decode("utf-8", errors="replace")
 
     @staticmethod
-    def _chunk_text(
-        text: str, target_chars: int = 1200, overlap_chars: int = 150
-    ) -> list[tuple[int, int, str]]:
+    def _chunk_text(text: str, target_chars: int = 1200, overlap_chars: int = 150) -> list[tuple[int, int, str]]:
         lines = text.splitlines()
         if not lines:
             return []
@@ -444,7 +515,6 @@ class LocalStore:
         root = Path(folder_str)
         if not root.is_dir():
             return {"indexed": 0, "skipped": 0, "removed": 0}
-
         discovered: dict[str, tuple[float, int]] = {}
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".")]
@@ -463,9 +533,7 @@ class LocalStore:
                 discovered[str(p)] = (st.st_mtime, st.st_size)
 
         with self._lock:
-            existing_rows = self._conn.execute(
-                "SELECT path, mtime, size FROM files WHERE folder = ?", (folder_str,)
-            ).fetchall()
+            existing_rows = self._conn.execute("SELECT path, mtime, size FROM files WHERE folder = ?", (folder_str,)).fetchall()
             existing = {r["path"]: (r["mtime"], r["size"]) for r in existing_rows}
 
         removed = 0
@@ -493,20 +561,12 @@ class LocalStore:
                         [(fpath, s, e, c) for (s, e, c) in chunks],
                     )
                 self._conn.execute(
-                    """
-                    INSERT INTO files(path, folder, mtime, size, chunk_count)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET
-                        folder = excluded.folder,
-                        mtime = excluded.mtime,
-                        size = excluded.size,
-                        chunk_count = excluded.chunk_count
-                    """,
+                    "INSERT INTO files(path, folder, mtime, size, chunk_count) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET folder=excluded.folder, mtime=excluded.mtime, size=excluded.size, chunk_count=excluded.chunk_count",
                     (fpath, folder_str, mtime, size, len(chunks)),
                 )
                 self._conn.commit()
             indexed += 1
-
         return {"indexed": indexed, "skipped": skipped, "removed": removed}
 
     def index_all(self) -> dict[str, int]:
@@ -515,7 +575,18 @@ class LocalStore:
             res = self.index_folder(folder)
             for k in totals:
                 totals[k] += res[k]
+        self._last_refresh_ts = time.time()
         return totals
+
+    def refresh_if_stale(self, min_interval_s: float = 30.0) -> bool:
+        now = time.time()
+        if now - self._last_refresh_ts < min_interval_s:
+            return False
+        self._last_refresh_ts = now
+        if self.list_folders():
+            self.index_all()
+            return True
+        return False
 
     @staticmethod
     def _build_fts_query(query: str) -> str:
@@ -539,14 +610,9 @@ class LocalStore:
             return []
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT c.file_path, c.start_line, c.end_line, c.content, bm25(chunks_fts) AS score
-                FROM chunks_fts
-                JOIN chunks c ON c.id = chunks_fts.rowid
-                WHERE chunks_fts MATCH ?
-                ORDER BY score ASC
-                LIMIT ?
-                """,
+                "SELECT c.file_path, c.start_line, c.end_line, c.content, bm25(chunks_fts) AS score "
+                "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
+                "WHERE chunks_fts MATCH ? ORDER BY score ASC LIMIT ?",
                 (fts_query, limit),
             ).fetchall()
         return [
@@ -562,19 +628,11 @@ class LocalStore:
 
     def get_stats(self) -> dict[str, Any]:
         with self._lock:
-            folders = [
-                r["path"]
-                for r in self._conn.execute("SELECT path FROM folders ORDER BY added_at ASC").fetchall()
-            ]
+            folders = [r["path"] for r in self._conn.execute("SELECT path FROM folders ORDER BY added_at ASC").fetchall()]
             file_count = self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
             chunk_count = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         db_size = self.db_path.stat().st_size if self.db_path.exists() else 0
-        return {
-            "folders": folders,
-            "file_count": int(file_count),
-            "chunk_count": int(chunk_count),
-            "db_size_bytes": int(db_size),
-        }
+        return {"folders": folders, "file_count": int(file_count), "chunk_count": int(chunk_count), "db_size_bytes": int(db_size)}
 
 
 class ModelDownloader:
@@ -585,18 +643,10 @@ class ModelDownloader:
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._cancel = threading.Event()
-        self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = {
-            "status": "idle",
-            "model_id": "",
-            "current_file": "",
-            "file_index": 0,
-            "file_count": 0,
-            "downloaded_mb": 0.0,
-            "total_mb": 0.0,
-            "percent": 0.0,
-            "speed_mb_s": 0.0,
-            "error": "",
+            "status": "idle", "model_id": "", "current_file": "",
+            "file_index": 0, "file_count": 0, "downloaded_mb": 0.0,
+            "total_mb": 0.0, "percent": 0.0, "speed_mb_s": 0.0, "error": "",
         }
 
     def get_status(self) -> dict[str, Any]:
@@ -615,20 +665,12 @@ class ModelDownloader:
                 return False, f"Already downloading {self._state['model_id']}"
             self._cancel.clear()
             self._state = {
-                "status": "downloading",
-                "model_id": model_id,
+                "status": "downloading", "model_id": model_id,
                 "current_file": entry["files"][0]["filename"],
-                "file_index": 1,
-                "file_count": len(entry["files"]),
-                "downloaded_mb": 0.0,
-                "total_mb": 0.0,
-                "percent": 0.0,
-                "speed_mb_s": 0.0,
-                "error": "",
+                "file_index": 1, "file_count": len(entry["files"]),
+                "downloaded_mb": 0.0, "total_mb": 0.0, "percent": 0.0, "speed_mb_s": 0.0, "error": "",
             }
-
-        self._thread = threading.Thread(target=self._run, args=(entry,), daemon=True)
-        self._thread.start()
+        threading.Thread(target=self._run, args=(entry,), daemon=True).start()
         return True, f"Started downloading {entry['name']}"
 
     def _run(self, entry: dict[str, Any]) -> None:
@@ -643,12 +685,10 @@ class ModelDownloader:
                 part = self.models_dir / f"{f['filename']}.part"
                 if dest.exists() and dest.stat().st_size > 1024 * 1024:
                     continue
-
                 existing = part.stat().st_size if part.exists() else 0
-                headers = {"User-Agent": "LocalAI-macOS/1.0"}
+                headers = {"User-Agent": "LocalAI-macOS/2.0"}
                 if existing > 0:
                     headers["Range"] = f"bytes={existing}-"
-
                 req = urllib.request.Request(f["url"], headers=headers)
                 with urllib.request.urlopen(req, timeout=60.0) as resp:
                     status_code = getattr(resp, "status", 200)
@@ -657,7 +697,6 @@ class ModelDownloader:
                     content_len = int(resp.headers.get("Content-Length") or 0)
                     total_bytes = existing + content_len if content_len > 0 else 0
                     mode = "ab" if existing > 0 and status_code == 206 else "wb"
-
                     downloaded = existing
                     t0 = time.time()
                     bytes_since = 0
@@ -675,26 +714,19 @@ class ModelDownloader:
                                 speed = (bytes_since / (1024 * 1024)) / dt
                                 pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
                                 with self._lock:
-                                    self._state.update(
-                                        {
-                                            "current_file": f["filename"],
-                                            "file_index": idx,
-                                            "file_count": len(files),
-                                            "downloaded_mb": round(downloaded / (1024 * 1024), 1),
-                                            "total_mb": round(total_bytes / (1024 * 1024), 1),
-                                            "percent": round(min(99.9, pct), 1),
-                                            "speed_mb_s": round(speed, 1),
-                                        }
-                                    )
+                                    self._state.update({
+                                        "current_file": f["filename"], "file_index": idx, "file_count": len(files),
+                                        "downloaded_mb": round(downloaded / (1024 * 1024), 1),
+                                        "total_mb": round(total_bytes / (1024 * 1024), 1),
+                                        "percent": round(min(99.9, pct), 1), "speed_mb_s": round(speed, 1),
+                                    })
                                 t0 = now
                                 bytes_since = 0
-
                 if self._cancel.is_set():
                     with self._lock:
                         self._state["status"] = "cancelled"
                     return
                 part.replace(dest)
-
             with self._lock:
                 self._state.update({"status": "completed", "percent": 100.0, "speed_mb_s": 0.0})
         except Exception as exc:
@@ -702,16 +734,54 @@ class ModelDownloader:
                 self._state.update({"status": "error", "error": str(exc)})
 
 
-class RuntimeState:
-    """Tracks managed NullMoth llama-server process and local GGUF models."""
+def is_on_battery() -> bool:
+    if sys.platform == "darwin" and shutil.which("pmset"):
+        try:
+            res = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=2.0)
+            return "Battery Power" in res.stdout
+        except Exception:
+            return False
+    ac = Path("/sys/class/power_supply/ACAD/online")
+    if ac.exists():
+        try:
+            return ac.read_text().strip() != "1"
+        except Exception:
+            pass
+    return False
 
-    def __init__(self, models_dir: Path) -> None:
+
+class RuntimeState:
+    """Manages NullMoth llama-server with Auto-Wake and Idle Auto-Sleep VRAM watchdog."""
+
+    def __init__(self, models_dir: Path, settings_store: SettingsStore) -> None:
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.settings_store = settings_store
         self._proc_lock = threading.Lock()
         self.llama_proc: subprocess.Popen[bytes] | None = None
         self.active_gguf: str | None = None
         self.last_server_error: str | None = None
+        self.last_activity_ts = time.time()
+        self._stop_watchdog = threading.Event()
+        threading.Thread(target=self._idle_watchdog_loop, daemon=True).start()
+
+    def touch_activity(self) -> None:
+        self.last_activity_ts = time.time()
+
+    def shutdown(self) -> None:
+        self._stop_watchdog.set()
+        self.stop_llama_server()
+
+    def _idle_watchdog_loop(self) -> None:
+        while not self._stop_watchdog.wait(15.0):
+            if not self.is_managed_running():
+                continue
+            cfg = self.settings_store.get()
+            timeout_min = int(cfg.get("idle_sleep_batt_min", 1) if is_on_battery() else cfg.get("idle_sleep_ac_min", 3))
+            if timeout_min <= 0:
+                continue
+            if time.time() - self.last_activity_ts >= timeout_min * 60:
+                self.stop_llama_server()
 
     def find_llama_server_bin(self) -> str | None:
         candidates = [
@@ -749,14 +819,11 @@ class RuntimeState:
                     continue
                 seen.add(resolved)
                 mmproj = self._find_matching_mmproj(gguf.parent, gguf.name)
-                found.append(
-                    {
-                        "name": gguf.name,
-                        "path": resolved,
-                        "mmproj": str(mmproj.resolve()) if mmproj else "",
-                        "size_gb": f"{gguf.stat().st_size / (1024**3):.2f}",
-                    }
-                )
+                found.append({
+                    "name": gguf.name, "path": resolved,
+                    "mmproj": str(mmproj.resolve()) if mmproj else "",
+                    "size_gb": f"{gguf.stat().st_size / (1024**3):.2f}",
+                })
         return found
 
     @staticmethod
@@ -774,13 +841,22 @@ class RuntimeState:
         with self._proc_lock:
             return self.llama_proc is not None and self.llama_proc.poll() is None
 
-    def start_llama_server(self, model_path: str, cpu_only: bool = False) -> tuple[bool, str]:
+    def ensure_llama_running(self, cpu_only: bool = False) -> bool:
+        if _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6) or _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6):
+            self.touch_activity()
+            return True
+        if not self.settings_store.get().get("auto_wake", True):
+            return False
+        ggufs = self.find_gguf_models()
+        if not ggufs or not self.find_llama_server_bin():
+            return False
+        ok, _ = self.start_llama_server(ggufs[0]["path"], cpu_only=cpu_only, wait_sec=25.0)
+        return ok
+
+    def start_llama_server(self, model_path: str, cpu_only: bool = False, wait_sec: float = 5.0) -> tuple[bool, str]:
         bin_path = self.find_llama_server_bin()
         if not bin_path:
-            return False, (
-                "llama-server binary not found. Run /Library/NullMoth/ai/ai_install.sh "
-                "on macOS first (or install llama.cpp)."
-            )
+            return False, "llama-server binary not found. Run /Library/NullMoth/ai/ai_install.sh on macOS first."
         mpath = Path(model_path).expanduser()
         if not mpath.is_file():
             return False, f"GGUF model not found: {mpath}"
@@ -799,13 +875,12 @@ class RuntimeState:
 
         with self._proc_lock:
             self.last_server_error = None
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
-            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
             self.llama_proc = proc
             self.active_gguf = mpath.name
+            self.touch_activity()
 
-        deadline = time.time() + 5.0
+        deadline = time.time() + wait_sec
         while time.time() < deadline:
             if proc.poll() is not None:
                 err_out = ""
@@ -816,9 +891,7 @@ class RuntimeState:
                     self.active_gguf = None
                     self.last_server_error = err_out or f"Exited with code {proc.returncode}"
                 return False, f"llama-server failed to start: {self.last_server_error}"
-            if _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6) or _http_ok(
-                f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6
-            ):
+            if _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6) or _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6):
                 return True, f"Started {mpath.name} on RTX 4060 (:8080)"
             time.sleep(0.35)
 
@@ -866,19 +939,16 @@ def get_macos_gpu_info() -> dict[str, Any]:
         "gpu_name": "Unknown GPU",
         "metal": "",
         "vram": "",
+        "on_battery": is_on_battery(),
         "nullmoth_ai_staged": nullmoth_script.exists(),
     }
     if sys.platform != "darwin":
         info["gpu_name"] = f"Linux host test mode ({os.uname().machine})"
         return info
     try:
-        res = subprocess.run(
-            ["system_profiler", "SPDisplaysDataType", "-json"],
-            capture_output=True, text=True, timeout=5.0, check=False,
-        )
+        res = subprocess.run(["system_profiler", "SPDisplaysDataType", "-json"], capture_output=True, text=True, timeout=5.0)
         if res.returncode == 0:
-            data = json.loads(res.stdout)
-            gpus = data.get("SPDisplaysDataType", [])
+            gpus = json.loads(res.stdout).get("SPDisplaysDataType", [])
             if gpus:
                 names = []
                 for g in gpus:
@@ -896,11 +966,13 @@ def get_macos_gpu_info() -> dict[str, Any]:
 
 
 def get_full_status(
-    store: LocalStore, runtime: RuntimeState, downloader: ModelDownloader
+    store: LocalStore,
+    runtime: RuntimeState,
+    downloader: ModelDownloader,
+    pstore: cloud_client.ProviderStore,
+    settings_store: SettingsStore,
 ) -> dict[str, Any]:
-    llama_up = _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.8) or _http_ok(
-        f"{DEFAULT_LLAMA_HOST}/health", timeout=0.8
-    )
+    llama_up = _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.8) or _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.8)
     ollama_up = _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.8)
 
     ollama_models: list[str] = []
@@ -927,18 +999,13 @@ def get_full_status(
 
     gguf_files = runtime.find_gguf_models()
     existing_names = {f["name"] for f in gguf_files}
-    catalog_view = []
-    for entry in MODEL_CATALOG:
-        main_file = entry["files"][0]["filename"]
-        catalog_view.append(
-            {
-                "id": entry["id"],
-                "name": entry["name"],
-                "size_label": entry["size_label"],
-                "description": entry["description"],
-                "installed": main_file in existing_names,
-            }
-        )
+    catalog_view = [
+        {
+            "id": e["id"], "name": e["name"], "size_label": e["size_label"],
+            "description": e["description"], "installed": e["files"][0]["filename"] in existing_names,
+        }
+        for e in MODEL_CATALOG
+    ]
 
     return {
         "hardware": get_macos_gpu_info(),
@@ -954,6 +1021,9 @@ def get_full_status(
         "ollama_models": ollama_models,
         "ollama_loaded": ollama_loaded,
         "docs_stats": store.get_stats(),
+        "providers": pstore.list_providers(mask_keys=True),
+        "provider_presets": cloud_client.PROVIDER_PRESETS,
+        "settings": settings_store.get(),
     }
 
 
@@ -988,17 +1058,9 @@ def capture_macos_clipboard_image() -> tuple[bool, str]:
     os.remove(tmp_png)
     script = (
         f'set outFile to POSIX file "{tmp_png}"\n'
-        'try\n'
-        '  set imgData to the clipboard as «class PNGf»\n'
-        '  set f to open for access outFile with write permission\n'
-        '  write imgData to f\n'
-        '  close access f\n'
-        'on error errMsg\n'
-        '  try\n'
-        '    close access outFile\n'
-        '  end try\n'
-        '  error errMsg\n'
-        'end try'
+        'try\n  set imgData to the clipboard as «class PNGf»\n'
+        '  set f to open for access outFile with write permission\n  write imgData to f\n  close access f\n'
+        'on error errMsg\n  try\n    close access outFile\n  end try\n  error errMsg\nend try'
     )
     try:
         res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5.0)
@@ -1032,12 +1094,9 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
                 capture_output=True, timeout=30.0, check=False,
             )
         elif sys.platform == "darwin" and shutil.which("sips"):
-            subprocess.run(
-                ["sips", "-s", "format", "png", str(pdf_path), "--out", str(out_png)],
-                capture_output=True, timeout=20.0, check=False,
-            )
+            subprocess.run(["sips", "-s", "format", "png", str(pdf_path), "--out", str(out_png)], capture_output=True, timeout=20.0, check=False)
         if not out_png.exists():
-            return False, "PDF rendering requires pdftoppm (brew install poppler) or macOS sips.", pages
+            return False, "PDF rendering requires pdftoppm or macOS sips.", pages
         _resize_png_with_sips(str(out_png))
         b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
         return True, f"data:image/png;base64,{b64}", pages
@@ -1045,9 +1104,71 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDownloader):
-    """Create HTTP request handler bound to LocalStore, RuntimeState, and ModelDownloader."""
+def run_sync_completion(
+    prompt: str,
+    runtime: RuntimeState,
+    pstore: cloud_client.ProviderStore,
+    image_data_url: str = "",
+    provider_id: str = "",
+) -> tuple[bool, str]:
+    """Run a single synchronous completion (used by macOS NSServices and headless OCR)."""
+    cloud_p = pstore.get_provider(provider_id) if provider_id else None
+    msgs = [
+        {"role": "system", "content": "Be direct, accurate, and follow instructions precisely."},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        if cloud_p:
+            out = [
+                str(v)
+                for k, v in cloud_client.chat_stream_cloud(cloud_p, msgs, image_data_url=image_data_url)
+                if k == "content"
+            ]
+            return True, "".join(out).strip()
 
+        runtime.touch_activity()
+        if runtime.ensure_llama_running():
+            user_val: Any = (
+                [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_data_url}}]
+                if image_data_url
+                else prompt
+            )
+            payload = {
+                "messages": [msgs[0], {"role": "user", "content": user_val}],
+                "stream": False,
+                "temperature": 0.15,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            data = _http_json(f"{DEFAULT_LLAMA_HOST}/v1/chat/completions", payload=payload, timeout=120.0)
+            txt = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+            return True, str(txt).strip()
+
+        if _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.8):
+            umsg: dict[str, Any] = {"role": "user", "content": prompt}
+            if image_data_url:
+                umsg["images"] = [image_data_url.split(",", 1)[-1]]
+            payload = {
+                "model": "qwen3.5:4b",
+                "messages": [msgs[0], umsg],
+                "stream": False,
+                "think": False,
+                "keep_alive": "3m",
+            }
+            data = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/chat", payload=payload, timeout=120.0)
+            return True, str((data.get("message") or {}).get("content", "")).strip()
+
+        return False, "No local AI server or cloud API configured."
+    except Exception as exc:
+        return False, str(exc)
+
+
+def make_handler(
+    store: LocalStore,
+    runtime: RuntimeState,
+    downloader: ModelDownloader,
+    pstore: cloud_client.ProviderStore,
+    settings_store: SettingsStore,
+):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1086,8 +1207,25 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                 self.wfile.write(html)
                 return
 
+            if path == "/hud":
+                html = (APP_DIR / "hud.html").read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
             if path == "/api/status":
-                self._send_json(get_full_status(store, runtime, downloader))
+                self._send_json(get_full_status(store, runtime, downloader, pstore, settings_store))
+                return
+
+            if path == "/api/settings":
+                self._send_json(settings_store.get())
+                return
+
+            if path == "/api/providers":
+                self._send_json({"providers": pstore.list_providers(mask_keys=True), "presets": cloud_client.PROVIDER_PRESETS})
                 return
 
             if path == "/api/models/download/status":
@@ -1097,6 +1235,7 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             if path == "/api/docs/search":
                 qs = urllib.parse.parse_qs(parsed.query)
                 q = qs.get("q", [""])[0]
+                store.refresh_if_stale()
                 hits = store.search(q, limit=5) if q.strip() else []
                 self._send_json({"hits": hits})
                 return
@@ -1121,12 +1260,8 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-                cid = rest.strip("/")
-                conv = store.get_conversation(cid)
-                if conv is None:
-                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
-                else:
-                    self._send_json(conv)
+                conv = store.get_conversation(rest.strip("/"))
+                self._send_json(conv if conv else {"error": "Not found"}, status=HTTPStatus.OK if conv else HTTPStatus.NOT_FOUND)
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -1135,8 +1270,11 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path.startswith("/api/conversations/"):
                 cid = parsed.path[len("/api/conversations/"):].strip("/")
-                ok = store.delete_conversation(cid)
-                self._send_json({"ok": ok})
+                self._send_json({"ok": store.delete_conversation(cid)})
+                return
+            if parsed.path.startswith("/api/providers/"):
+                pid = parsed.path[len("/api/providers/"):].strip("/")
+                self._send_json({"ok": pstore.delete_provider(pid)})
                 return
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -1145,8 +1283,7 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             if parsed.path.startswith("/api/conversations/"):
                 cid = parsed.path[len("/api/conversations/"):].strip("/")
                 body = self._read_json()
-                ok = store.rename_conversation(cid, str(body.get("title", "")))
-                self._send_json({"ok": ok})
+                self._send_json({"ok": store.rename_conversation(cid, str(body.get("title", "")))})
                 return
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -1154,18 +1291,120 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
-            if path == "/api/conversations":
+            if path == "/api/settings":
+                self._send_json(settings_store.update(self._read_json()))
+                return
+
+            if path == "/api/system/launch-agent":
                 body = self._read_json()
-                conv = store.create_conversation(
-                    title=str(body.get("title", "New Chat")),
-                    lang=str(body.get("lang", "General")),
+                ok, msg = toggle_launch_agent(bool(body.get("enabled", False)))
+                self._send_json({"ok": ok, "message": msg, "launch_at_login": LAUNCH_AGENT_PATH.exists()})
+                return
+
+            if path == "/api/providers":
+                b = self._read_json()
+                saved = pstore.upsert_provider(
+                    name=str(b.get("name", "")),
+                    preset=str(b.get("preset", "openai")),
+                    base_url=str(b.get("base_url", "")),
+                    model=str(b.get("model", "")),
+                    api_key=str(b.get("api_key", "")),
+                    api_type=str(b.get("api_type", "")),
+                    provider_id=str(b.get("id", "")),
+                    set_default=bool(b.get("set_default", True)),
                 )
-                self._send_json(conv)
+                self._send_json({"ok": True, "provider": saved})
+                return
+
+            if path.startswith("/api/providers/") and path.endswith("/test"):
+                pid = path[len("/api/providers/"):-len("/test")].strip("/")
+                prov = pstore.get_provider(pid)
+                if not prov:
+                    self._send_json({"ok": False, "message": "Provider not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                ok, msg = cloud_client.test_provider(prov)
+                self._send_json({"ok": ok, "message": msg})
+                return
+
+            if path.startswith("/api/providers/") and path.endswith("/default"):
+                pid = path[len("/api/providers/"):-len("/default")].strip("/")
+                pstore.set_default_provider(pid)
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/transform":
+                b = self._read_json()
+                mode = str(b.get("mode", "rewrite")).lower()
+                text = str(b.get("text", "")).strip()
+                provider_id = str(b.get("provider_id", ""))
+                if not text:
+                    self._send_json({"ok": False, "error": "Empty text"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                prefix = TRANSFORM_PROMPTS.get(mode, TRANSFORM_PROMPTS["rewrite"])
+                ok, result = run_sync_completion(f"{prefix}{text}", runtime, pstore, provider_id=provider_id)
+                self._send_json({"ok": ok, "result": result if ok else "", "error": "" if ok else result})
+                return
+
+            if path == "/api/capture/headless-ocr":
+                ok, data_url = capture_macos_screen()
+                if not ok:
+                    self._send_json({"ok": False, "error": data_url})
+                    return
+                notify_macos("Local AI OCR", "Reading captured area…")
+                ocr_ok, txt = run_sync_completion(
+                    "Transcribe all visible text or code accurately. Preserve indentation. Output only the extracted text.",
+                    runtime, pstore, image_data_url=data_url,
+                )
+                if ocr_ok and txt:
+                    copy_to_clipboard(txt)
+                    notify_macos(f"OCR Copied ({len(txt)} chars)", txt)
+                else:
+                    notify_macos("Local AI OCR Error", txt or "No text detected")
+                self._send_json({"ok": ocr_ok, "text": txt})
+                return
+
+            if path == "/api/capture/file-ocr":
+                b = self._read_json()
+                fpath = Path(str(b.get("path", ""))).expanduser()
+                if not fpath.is_file():
+                    self._send_json({"ok": False, "error": "File not found"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if fpath.suffix.lower() == ".pdf":
+                    ok, data_url, _ = render_pdf_page_to_data_url(fpath.read_bytes(), page=1)
+                    if not ok:
+                        self._send_json({"ok": False, "error": data_url})
+                        return
+                else:
+                    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                    data_url = f"data:image/png;base64,{b64}"
+                ocr_ok, txt = run_sync_completion(
+                    "Transcribe all visible text or code from this file accurately. Output only the extracted content.",
+                    runtime, pstore, image_data_url=data_url,
+                )
+                if ocr_ok and txt:
+                    copy_to_clipboard(txt)
+                    notify_macos(f"OCR Copied: {fpath.name}", txt)
+                self._send_json({"ok": ocr_ok, "text": txt})
+                return
+
+            if path == "/api/capture/read-file":
+                b = self._read_json()
+                fpath = Path(str(b.get("path", ""))).expanduser()
+                if not fpath.is_file():
+                    self._send_json({"ok": False, "error": "File not found"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                content = LocalStore._extract_text(fpath)[:12000]
+                self._send_json({"ok": True, "name": fpath.name, "content": content})
+                return
+
+            if path == "/api/conversations":
+                b = self._read_json()
+                self._send_json(store.create_conversation(str(b.get("title", "New Chat")), str(b.get("lang", "General"))))
                 return
 
             if path == "/api/models/download":
-                body = self._read_json()
-                ok, msg = downloader.start(str(body.get("model_id", "qwen3.5-4b")))
+                b = self._read_json()
+                ok, msg = downloader.start(str(b.get("model_id", "qwen3.5-4b")))
                 self._send_json({"ok": ok, "message": msg})
                 return
 
@@ -1185,42 +1424,19 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                 return
 
             if path == "/api/capture/pdf-page":
-                body = self._read_json()
-                data_url = str(body.get("data_url", ""))
-                page = int(body.get("page", 1))
+                b = self._read_json()
+                data_url = str(b.get("data_url", ""))
+                page = int(b.get("page", 1))
                 if not data_url:
                     self._send_json({"ok": False, "error": "Missing PDF data"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                raw_b64 = data_url.split(",", 1)[-1]
-                ok, out_url, total_pages = render_pdf_page_to_data_url(base64.b64decode(raw_b64), page)
-                self._send_json(
-                    {
-                        "ok": ok,
-                        "data_url": out_url if ok else "",
-                        "pages": total_pages,
-                        "error": "" if ok else out_url,
-                    }
-                )
+                ok, out_url, total_pages = render_pdf_page_to_data_url(base64.b64decode(data_url.split(",", 1)[-1]), page)
+                self._send_json({"ok": ok, "data_url": out_url if ok else "", "pages": total_pages, "error": "" if ok else out_url})
                 return
 
             if path == "/api/clipboard/copy":
-                body = self._read_json()
-                text = str(body.get("text", ""))
-                if not text:
-                    self._send_json({"ok": False})
-                    return
-                if sys.platform == "darwin" and shutil.which("pbcopy"):
-                    subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3.0, check=False)
-                    self._send_json({"ok": True})
-                    return
-                if shutil.which("wl-copy"):
-                    proc = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
-                    assert proc.stdin is not None
-                    proc.stdin.write(text.encode("utf-8"))
-                    proc.stdin.close()
-                    self._send_json({"ok": True})
-                    return
-                self._send_json({"ok": False})
+                b = self._read_json()
+                self._send_json({"ok": copy_to_clipboard(str(b.get("text", "")))})
                 return
 
             if path == "/api/docs/pick-folder":
@@ -1240,8 +1456,8 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                 return
 
             if path == "/api/docs/add-folder":
-                body = self._read_json()
-                folder = str(body.get("path", "")).strip()
+                b = self._read_json()
+                folder = str(b.get("path", "")).strip()
                 if not folder or not Path(folder).expanduser().is_dir():
                     self._send_json({"ok": False, "error": "Directory does not exist."}, status=HTTPStatus.BAD_REQUEST)
                     return
@@ -1250,8 +1466,8 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                 return
 
             if path == "/api/docs/remove-folder":
-                body = self._read_json()
-                folder = str(body.get("path", "")).strip()
+                b = self._read_json()
+                folder = str(b.get("path", "")).strip()
                 if folder:
                     store.remove_folder(folder)
                 self._send_json({"ok": True, "stats": store.get_stats()})
@@ -1263,15 +1479,13 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                 return
 
             if path == "/api/server/start":
-                body = self._read_json()
-                model_path = str(body.get("model_path", "")).strip()
-                cpu_only = bool(body.get("cpu_only", False))
+                b = self._read_json()
+                model_path = str(b.get("model_path", "")).strip()
+                cpu_only = bool(b.get("cpu_only", False))
                 if not model_path:
                     ggufs = runtime.find_gguf_models()
                     if not ggufs:
-                        self._send_json(
-                            {"ok": False, "message": "No GGUF models found. Download Qwen 3.5 4B in Docs & Models."}
-                        )
+                        self._send_json({"ok": False, "message": "No GGUF models found. Download Qwen 3.5 4B first."})
                         return
                     model_path = ggufs[0]["path"]
                 ok, msg = runtime.start_llama_server(model_path, cpu_only=cpu_only)
@@ -1289,11 +1503,7 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                     for m in ps.get("models", []):
                         name = m.get("name") or m.get("model")
                         if name:
-                            _http_json(
-                                f"{DEFAULT_OLLAMA_HOST}/api/generate",
-                                payload={"model": name, "keep_alive": 0},
-                                timeout=8.0,
-                            )
+                            _http_json(f"{DEFAULT_OLLAMA_HOST}/api/generate", payload={"model": name, "keep_alive": 0}, timeout=8.0)
                     self._send_json({"ok": True})
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)})
@@ -1319,6 +1529,7 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             use_docs = bool(body.get("use_docs", False))
             think = bool(body.get("think", False))
             backend = str(body.get("backend", "auto"))
+            provider_id = str(body.get("provider_id", "")).strip()
             model = str(body.get("model", "qwen3.5:4b"))
             cpu_only = bool(body.get("cpu_only", False))
             save_chat = bool(body.get("save_chat", False))
@@ -1340,14 +1551,11 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             hits: list[dict[str, Any]] = []
             sources_payload: list[dict[str, Any]] = []
             if use_docs:
+                store.refresh_if_stale()
                 hits = store.search(prompt, limit=4)
                 if hits:
                     sources_payload = [
-                        {
-                            "file_path": h["file_path"],
-                            "start_line": h["start_line"],
-                            "end_line": h["end_line"],
-                        }
+                        {"file_path": h["file_path"], "start_line": h["start_line"], "end_line": h["end_line"]}
                         for h in hits
                     ]
                     self._sse_event("sources", sources_payload)
@@ -1355,8 +1563,7 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             user_content = prompt
             if hits:
                 ctx = "\n\n---\n\n".join(
-                    f"[{h['file_path']}:{h['start_line']}-{h['end_line']}]\n{h['content']}"
-                    for h in hits
+                    f"[{h['file_path']}:{h['start_line']}-{h['end_line']}]\n{h['content']}" for h in hits
                 )
                 user_content = (
                     "Relevant excerpts from the user's local docs (cite path:lines when used):\n\n"
@@ -1364,63 +1571,59 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                 )
 
             sys_prompt = LANGUAGE_PROMPTS.get(lang, LANGUAGE_PROMPTS["General"])
-
-            chosen_backend = backend
-            if chosen_backend == "auto":
-                if _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6) or _http_ok(
-                    f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6
-                ):
-                    chosen_backend = "llama-server"
-                elif _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.6):
-                    chosen_backend = "ollama"
-                else:
-                    self._sse_event(
-                        "error",
-                        {
-                            "error": (
-                                "No local AI server running on :8080 (NullMoth llama-server) "
-                                "or :11434 (Ollama). Click Start RTX 4060 Server in Docs & Models."
-                            )
-                        },
-                    )
-                    self._sse_event("done", {})
-                    return
-
-            t_start = time.time()
             acc_content: list[str] = []
             acc_thinking: list[str] = []
             stats_out: dict[str, Any] = {}
+
             try:
-                if chosen_backend == "llama-server":
-                    stats_out = self._stream_llama_server(
-                        sys_prompt, history, user_content, image_data_url, think, acc_content, acc_thinking
-                    )
+                cloud_p = pstore.get_provider(provider_id) if provider_id else None
+                if cloud_p:
+                    msgs = [{"role": "system", "content": sys_prompt}]
+                    for h in history[-8:]:
+                        if h.get("role") in ("user", "assistant") and h.get("content"):
+                            msgs.append({"role": h["role"], "content": h["content"]})
+                    msgs.append({"role": "user", "content": user_content})
+                    for kind, val in cloud_client.chat_stream_cloud(cloud_p, msgs, image_data_url=image_data_url):
+                        if kind == "thinking":
+                            acc_thinking.append(str(val))
+                            self._sse_event("thinking", {"text": str(val)})
+                        elif kind == "content":
+                            acc_content.append(str(val))
+                            self._sse_event("content", {"text": str(val)})
+                        elif kind == "stats":
+                            stats_out = dict(val)
                 else:
-                    stats_out = self._stream_ollama(
-                        model, sys_prompt, history, user_content, image_data_url, think, cpu_only,
-                        acc_content, acc_thinking,
-                    )
+                    runtime.touch_activity()
+                    chosen = backend
+                    if chosen == "auto":
+                        if runtime.ensure_llama_running(cpu_only=cpu_only):
+                            chosen = "llama-server"
+                        elif _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.6):
+                            chosen = "ollama"
+                        else:
+                            raise RuntimeError(
+                                "No local AI server running on :8080 or :11434. "
+                                "Download Qwen 3.5 4B or select a 3rd-Party Cloud API."
+                            )
+                    elif chosen == "llama-server":
+                        runtime.ensure_llama_running(cpu_only=cpu_only)
 
-                elapsed = max(0.05, time.time() - t_start)
-                if not stats_out:
-                    approx_tokens = max(1, len("".join(acc_content + acc_thinking)) // 4)
-                    stats_out = {
-                        "tokens": approx_tokens,
-                        "elapsed_s": round(elapsed, 2),
-                        "tps": round(approx_tokens / elapsed, 1),
-                        "backend": "NullMoth RTX 4060" if chosen_backend == "llama-server" else "Ollama",
-                    }
-                self._sse_event("stats", stats_out)
+                    if chosen == "llama-server":
+                        stats_out = self._stream_llama_server(
+                            sys_prompt, history, user_content, image_data_url, think, acc_content, acc_thinking
+                        )
+                    else:
+                        stats_out = self._stream_ollama(
+                            model, sys_prompt, history, user_content, image_data_url, think, cpu_only, acc_content, acc_thinking
+                        )
 
+                if stats_out:
+                    self._sse_event("stats", stats_out)
                 if save_chat and conv_id and (acc_content or acc_thinking):
                     store.add_message(
-                        conv_id,
-                        "assistant",
-                        "".join(acc_content).strip(),
+                        conv_id, "assistant", "".join(acc_content).strip(),
                         thinking="".join(acc_thinking).strip(),
-                        sources=sources_payload,
-                        stats=stats_out,
-                        lang=lang,
+                        sources=sources_payload, stats=stats_out, lang=lang,
                     )
             except Exception as exc:
                 self._sse_event("error", {"error": str(exc)})
@@ -1431,39 +1634,22 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                     pass
 
         def _stream_llama_server(
-            self,
-            sys_prompt: str,
-            history: list[dict[str, Any]],
-            user_content: str,
-            image_data_url: str,
-            think: bool,
-            acc_content: list[str],
-            acc_thinking: list[str],
+            self, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
+            image_data_url: str, think: bool, acc_content: list[str], acc_thinking: list[str],
         ) -> dict[str, Any]:
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for h in history[-8:]:
                 if h.get("role") in ("user", "assistant") and h.get("content"):
                     messages.append({"role": h["role"], "content": h["content"]})
-
             if image_data_url:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": user_content},
-                            {"type": "image_url", "image_url": {"url": image_data_url}},
-                        ],
-                    }
-                )
+                messages.append({
+                    "role": "user",
+                    "content": [{"type": "text", "text": user_content}, {"type": "image_url", "image_url": {"url": image_data_url}}],
+                })
             else:
                 messages.append({"role": "user", "content": user_content})
 
-            payload = {
-                "messages": messages,
-                "stream": True,
-                "temperature": 0.2,
-                "chat_template_kwargs": {"enable_thinking": think},
-            }
+            payload = {"messages": messages, "stream": True, "temperature": 0.2, "chat_template_kwargs": {"enable_thinking": think}}
             req = urllib.request.Request(
                 f"{DEFAULT_LLAMA_HOST}/v1/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),
@@ -1499,47 +1685,26 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
                         self._sse_event("content", {"text": content})
             elapsed = max(0.05, time.time() - t0)
             tokens = usage_tokens or chunk_count
-            return {
-                "tokens": tokens,
-                "elapsed_s": round(elapsed, 2),
-                "tps": round(tokens / elapsed, 1),
-                "backend": "NullMoth RTX 4060",
-            }
+            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tokens / elapsed, 1), "backend": "NullMoth RTX 4060"}
 
         def _stream_ollama(
-            self,
-            model: str,
-            sys_prompt: str,
-            history: list[dict[str, Any]],
-            user_content: str,
-            image_data_url: str,
-            think: bool,
-            cpu_only: bool,
-            acc_content: list[str],
-            acc_thinking: list[str],
+            self, model: str, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
+            image_data_url: str, think: bool, cpu_only: bool, acc_content: list[str], acc_thinking: list[str],
         ) -> dict[str, Any]:
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for h in history[-8:]:
                 if h.get("role") in ("user", "assistant") and h.get("content"):
                     messages.append({"role": h["role"], "content": h["content"]})
-
             user_msg: dict[str, Any] = {"role": "user", "content": user_content}
             if image_data_url:
                 user_msg["images"] = [image_data_url.split(",", 1)[-1]]
             messages.append(user_msg)
-
             opts: dict[str, Any] = {"num_ctx": 8192}
             if cpu_only:
                 opts["num_gpu"] = 0
 
             def _open(include_think: bool):
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "stream": True,
-                    "keep_alive": "3m",
-                    "options": opts,
-                }
+                payload: dict[str, Any] = {"model": model, "messages": messages, "stream": True, "keep_alive": "3m", "options": opts}
                 if include_think:
                     payload["think"] = think
                 req = urllib.request.Request(
@@ -1584,36 +1749,35 @@ def make_handler(store: LocalStore, runtime: RuntimeState, downloader: ModelDown
             elapsed = max(0.05, time.time() - t0)
             tokens = eval_count or max(1, len("".join(acc_content + acc_thinking)) // 4)
             tps = (eval_count / (eval_ns / 1e9)) if (eval_count > 0 and eval_ns > 0) else (tokens / elapsed)
-            return {
-                "tokens": tokens,
-                "elapsed_s": round(elapsed, 2),
-                "tps": round(tps, 1),
-                "backend": "Ollama (CPU)" if cpu_only else "Ollama",
-            }
+            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tps, 1), "backend": "Ollama (CPU)" if cpu_only else "Ollama"}
 
     return Handler
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Local AI macOS + NullMoth backend")
+    parser = argparse.ArgumentParser(description="Local AI macOS + NullMoth + Cloud backend")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", type=str, default=str(DEFAULT_DB_PATH))
     parser.add_argument("--models-dir", type=str, default=str(DEFAULT_MODELS_DIR))
+    parser.add_argument("--providers", type=str, default=str(cloud_client.DEFAULT_PROVIDERS_PATH))
+    parser.add_argument("--settings", type=str, default=str(DEFAULT_SETTINGS_PATH))
     args = parser.parse_args()
 
     store = LocalStore(Path(args.db))
-    runtime = RuntimeState(Path(args.models_dir))
+    settings_store = SettingsStore(Path(args.settings))
+    runtime = RuntimeState(Path(args.models_dir), settings_store)
     downloader = ModelDownloader(Path(args.models_dir))
+    pstore = cloud_client.ProviderStore(Path(args.providers))
 
     def _cleanup(*_a: Any) -> None:
         downloader.cancel()
-        runtime.stop_llama_server()
+        runtime.shutdown()
         store.close()
 
     atexit.register(_cleanup)
     signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(store, runtime, downloader))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(store, runtime, downloader, pstore, settings_store))
     print(f"Local AI backend listening on http://127.0.0.1:{args.port}", flush=True)
     try:
         server.serve_forever()

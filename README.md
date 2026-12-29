@@ -1,61 +1,39 @@
-# Local AI for macOS Tahoe 26 + NullMoth (RTX 4060)
+# Local AI v2.0 for macOS Tahoe 26 + NullMoth (RTX 4060) & 3rd-Party Cloud APIs
 
-Native macOS companion to `/home/quocanh/local-ai` built specifically for your **ASUS TUF Gaming A15 FA507XV Hackintosh** running **macOS Tahoe 26** with **NullMoth (`1401-Mac-3.4.1.dmg` — latest Dec 2026 release)**.
+Apple Intelligence–style local-first AI workspace built for **macOS Tahoe 26** (Universal `x86_64` + `arm64`, tailored for **NullMoth `1401-Mac-3.4.1.dmg` RTX 4060** Hackintoshes and Apple Silicon Macs).
 
-## Features
-- **Ask & Code (Python, C++, Rust, Swift, macOS Shell):** Streaming answers, fenced code extraction, optional **Deep Think**, and zero-dependency **SQLite FTS5** local docs retrieval (`.md`, `.py`, `.cpp`, `.rs`, `.swift`, `.pdf`, `.rtf`, `.docx`).
-- **OCR & Vision:** Native macOS **`screencapture -i`** crosshair region capture, **`Cmd+V`** clipboard image paste, drag-and-drop image OCR, and 1-click presets (*Extract Text*, *Extract Code*, *Markdown / Table*, *Math / LaTeX*, *Explain / Fix Error*).
-- **NullMoth RTX 4060 GPU Engine:** Launches & stops NullMoth's CUDA/NVK `llama-server` (`:8080`) with `Qwen3.5-4B-Q4_K_M.gguf` + `mmproj-F16.gguf` (or connects automatically to Ollama `:11434` if running). Includes a 1-click **Stop & Free VRAM** button.
-
----
-
-## Option A: Build `.dmg` Automatically on GitHub Actions (`macos-26`)
-This folder is a self-contained GitHub repo ready for CI/CD using **`macos-26`**, **`actions/checkout@v6`**, and **`actions/upload-artifact@v4`**. It cross-compiles a **Universal2 (`x86_64` + `arm64`)** `Local AI.app` (so it runs natively on your **x86_64** Hackintosh AND Apple Silicon Macs) and packages `LocalAI-macOS-Universal.dmg`.
-
-```bash
-cd /home/quocanh/FA507XV-Hackintosh/post-install/local-ai-mac
-git init -b main
-git add .
-git commit -m "Initial Local AI macOS + NullMoth Universal build"
-# Push to your GitHub repo:
-git remote add origin https://github.com/cauvang32/local-ai-mac.git
-git push -u origin main
-
-# Optional: tag a release to auto-publish .dmg + .zip to GitHub Releases:
-git tag v1.0.0 && git push origin v1.0.0
-```
-
-Download **`LocalAI-macOS-Universal.dmg`** from the **Actions** artifact (or **Releases**), open it on macOS Tahoe, drag **Local AI.app** to **Applications**, and run `download-qwen35-4b.sh` inside the `.dmg`!
-
-*(Note: Because the CI app is ad-hoc signed rather than Apple Developer notarized, on first launch run `xattr -dr com.apple.quarantine "/Applications/Local AI.app"` or right-click → Open.)*
+## What's Included in v2.0
+- **Global Hotkeys (Zero Accessibility Prompts — Carbon `RegisterEventHotKey`):**
+  - `⌘⌥Space` — Summon floating Liquid Glass **Spotlight HUD** over any app (including full-screen apps)
+  - `⌘⇧⌥O` — **Headless Screen OCR** (`screencapture -i` → `pbcopy` + macOS notification)
+  - `⌘⇧⌥W` — **Writing Tools HUD** (Proofread, Rewrite, Concise, Summarize, Translate EN↔VI, Explain/Fix Code)
+  - `⌘⇧⌥E` — **Visual Intelligence** (capture screen region & ask immediately)
+- **System-Wide macOS Right-Click `NSServices`:**
+  - Highlight text in Notes, Mail, Safari, Xcode, TextEdit, or Terminal → Right-Click → **Services → Local AI**:
+    - *Proofread (Replace)*, *Rewrite Clearly (Replace)*, *Make Concise (Replace)*, *Translate EN↔VI (Replace)* — replaces text **in place**
+    - *Summarize in HUD*, *Explain or Fix Code*
+  - Right-click files/folders in **Finder → Services → Local AI**:
+    - *OCR File to Clipboard*, *Explain File in HUD*, *Index Folder for Docs*
+- **Apple Shortcuts & URL Scheme (`localai://`):**
+  - `localai://ask?q=Explain+std::variant`, `localai://hud`, `localai://ocr`, `localai://writing-tools`, `localai://visual`, `localai://docs`
+- **Invisible GPU Power Management:**
+  - **Auto-Wake** starts NullMoth `llama-server` on demand; **Idle Auto-Sleep** automatically frees RTX 4060 VRAM after 3 min on AC / 1 min on battery (`pmset`).
+  - Optional **Launch silently in Menu Bar at Login** (`LaunchAgent`).
+- **On-Device Apple Speech Recognition (`SFSpeechRecognizer`):** Click `🎤` in the HUD or full app for zero-download voice dictation.
+- **Hybrid Local + 3rd-Party Cloud APIs (Heavy Tasks):**
+  - Configure **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, Groq, or Custom OpenAI-compatible** APIs right inside **Docs & Models** (stored locally with `chmod 0600`).
+  - Switch between **Local RTX 4060** and **☁ Cloud** anytime, or click **☁ Retry with Cloud** on any reply.
 
 ---
 
-## Option B: Copy `local-ai-mac` Directly via `OCESP` Partition (from Ubuntu)
-Since `OCESP` (`nvme1n1p2`, FAT32) is directly readable inside macOS Tahoe, copy this folder onto it from Ubuntu:
-
-```bash
-sudo mkdir -p /mnt/ocesp && sudo mount /dev/disk/by-label/OCESP /mnt/ocesp && \
-sudo cp -r /home/quocanh/FA507XV-Hackintosh/post-install/local-ai-mac /mnt/ocesp/post-install/ && \
-sync && sudo umount /mnt/ocesp
-```
-
----
-
-## Step 2: Setup Inside macOS Tahoe 26
-1. *(If you haven't already after installing `1401-Mac-3.4.1.dmg` and rebooting)* — run NullMoth's AI installer:
+## Install on macOS Tahoe 26
+1. Download **`LocalAI-macOS-Universal.dmg`** from [GitHub Releases](https://github.com/cauvang32/local-ai-mac/releases).
+2. Drag **Local AI.app** to `/Applications`, then clear ad-hoc Gatekeeper quarantine on first launch:
    ```bash
-   /Library/NullMoth/ai/ai_install.sh
+   xattr -dr com.apple.quarantine "/Applications/Local AI.app"
    ```
-2. Mount `OCESP` in macOS (`diskutil list` → `sudo diskutil mount diskXs2`), then install **Local AI.app**:
-   ```bash
-   cd /Volumes/OCESP/post-install/local-ai-mac
-   bash install-mac.sh
-   ```
-3. Download **`Qwen3.5-4B` (`Q4_K_M` + Vision `mmproj`, ~3.4 GB)**:
-   ```bash
-   bash "$HOME/Library/Application Support/LocalAI/download-qwen35-4b.sh"
-   ```
-4. Open **`~/Applications/Local AI.app`** (or search **Local AI** in Spotlight).
-   - Go to **Docs & NullMoth GPU** → click **Start RTX 4060 Server**!
-   - When finished, click **Stop & Free VRAM** (or quit the app) to release RTX 4060 memory.
+3. *(If not done after installing NullMoth `1401-Mac-3.4.1.dmg`)* run `/Library/NullMoth/ai/ai_install.sh`.
+4. Open **Local AI** → click **Download Qwen 3.5 4B (~3.4 GB)** right inside the app (or add a 3rd-party Cloud API key) → done!
+
+## Build Locally or via GitHub Actions (`macos-26`)
+Push to `main` or tag `v*` to trigger `.github/workflows/build-macos.yml` on **`macos-26`** (compiles `x86_64` + `arm64` Universal2 binary, generates `AppIcon.icns`, ad-hoc signs, and publishes `.dmg`, `.zip`, and `SHA256SUMS.txt`).

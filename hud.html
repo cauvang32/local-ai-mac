@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local AI HUD</title>
+<style>
+  :root {
+    --bg: rgba(245, 246, 250, 0.78);
+    --surface: rgba(255, 255, 255, 0.88);
+    --border: rgba(0, 0, 0, 0.10);
+    --text: #1c1c1e;
+    --muted: #6e6e73;
+    --accent: #007aff;
+    --danger: #ff3b30;
+    --code-bg: #f1f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: rgba(24, 24, 28, 0.72);
+      --surface: rgba(38, 38, 44, 0.84);
+      --border: rgba(255, 255, 255, 0.13);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --accent: #0a84ff;
+      --danger: #ff453a;
+      --code-bg: #141418;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 13.5px; line-height: 1.48; overflow: hidden;
+  }
+  .hud { display: flex; flex-direction: column; height: 100vh; padding: 12px 14px; gap: 9px; }
+  .bar { display: flex; align-items: center; gap: 7px; -webkit-app-region: drag; }
+  .bar * { -webkit-app-region: no-drag; }
+  .spacer { flex: 1; }
+  .btn, .sel {
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    padding: 5px 10px; border-radius: 8px; cursor: pointer; outline: none;
+  }
+  .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+  .btn.danger { background: var(--danger); border-color: transparent; color: #fff; }
+  .btn.rec { background: var(--danger); color: #fff; border-color: transparent; }
+  .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pill {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    padding: 4px 9px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+  }
+  .pill:hover { border-color: var(--accent); color: var(--accent); }
+  .prompt-row {
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  }
+  .prompt-row input {
+    flex: 1; border: 0; background: transparent; color: var(--text);
+    font-size: 14px; outline: none; font-family: inherit;
+  }
+  .thumb-row {
+    display: none; align-items: center; gap: 8px; padding: 5px 8px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; font-size: 12px;
+  }
+  .thumb-row img { height: 42px; border-radius: 5px; }
+  .out {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .out pre {
+    background: var(--code-bg); padding: 9px 11px; border-radius: 8px; overflow-x: auto;
+    font-family: "SF Mono", Menlo, monospace; font-size: 12px; border: 1px solid var(--border);
+  }
+  .out code { font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); font-size: 11.5px; }
+  .foot { display: flex; align-items: center; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="hud">
+  <div class="bar">
+    <select class="sel" id="engineSel" title="Local GPU or 3rd-Party Cloud API">
+      <option value="">Local · NullMoth RTX 4060</option>
+    </select>
+    <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+      <input type="checkbox" id="docsChk" checked> Local Docs
+    </label>
+    <span class="spacer"></span>
+    <button class="btn" onclick="openFull()">Full App</button>
+    <button class="btn" onclick="hideHud()" title="Esc">✕</button>
+  </div>
+
+  <div class="pills" id="writingPills" style="display:none">
+    <button class="pill" onclick="runTool('proofread')">Proofread</button>
+    <button class="pill" onclick="runTool('rewrite')">Rewrite</button>
+    <button class="pill" onclick="runTool('concise')">Concise</button>
+    <button class="pill" onclick="runTool('summarize')">Summarize</button>
+    <button class="pill" onclick="runTool('translate')">Translate EN↔VI</button>
+    <button class="pill" onclick="runTool('explain')">Explain / Fix Code</button>
+  </div>
+
+  <div class="thumb-row" id="thumbRow">
+    <img id="thumbImg" alt="capture">
+    <span class="muted" style="flex:1" id="thumbLabel">Screen capture attached</span>
+    <button class="btn" onclick="clearImage()">Remove</button>
+  </div>
+
+  <div class="prompt-row">
+    <input id="promptInp" placeholder="Ask Local AI or 3rd-party Cloud… (Enter to ask, Esc to hide)">
+    <button class="btn" id="micBtn" onclick="toggleMic()" title="On-device macOS Speech">🎤</button>
+    <button class="btn" onclick="snapScreen()" title="Visual Intelligence screen capture">📷</button>
+    <button class="btn danger" id="stopBtn" style="display:none" onclick="stopRun()">Stop</button>
+    <button class="btn primary" id="askBtn" onclick="runAsk()">Ask</button>
+  </div>
+
+  <div class="out" id="outBox"><span class="muted">Ready. Press ⌘⌥Space anytime to summon over any full-screen app.</span></div>
+
+  <div class="foot">
+    <button class="btn" onclick="copyOut()">Copy</button>
+    <button class="btn" id="cloudRetryBtn" onclick="retryWithCloud()">☁ Retry with Cloud</button>
+    <span class="spacer"></span>
+    <span class="muted" id="statsLbl"></span>
+  </div>
+</div>
+
+<script>
+let activeAbort = null;
+let imageDataUrl = "";
+let contextText = "";
+let lastPrompt = "";
+let lastOut = "";
+let defaultCloudId = "";
+let isRecording = false;
+
+function postSwift(msg) {
+  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) {
+    window.webkit.messageHandlers.localai.postMessage(msg);
+  }
+}
+function hideHud() { stopRun(); postSwift({action: "hideHud"}); }
+function openFull() { postSwift({action: "openMain"}); }
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+}
+function renderLite(src) {
+  return src.split(/(```[\s\S]*?```)/g).map(p => {
+    if (p.startsWith("```") && p.endsWith("```")) {
+      const inner = p.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\n/, "");
+      return `<pre><code>${escapeHtml(inner)}</code></pre>`;
+    }
+    return escapeHtml(p).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  }).join("");
+}
+
+async function loadEngines() {
+  try {
+    const r = await fetch("/api/providers").then(x => x.json());
+    const sel = document.getElementById("engineSel");
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">Local · NullMoth RTX 4060</option>';
+    defaultCloudId = "";
+    for (const p of r.providers || []) {
+      const o = document.createElement("option");
+      o.value = p.id;
+      o.textContent = `☁ ${p.name}`;
+      sel.appendChild(o);
+      if (p.is_default || !defaultCloudId) defaultCloudId = p.id;
+    }
+    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+    document.getElementById("cloudRetryBtn").disabled = !defaultCloudId;
+  } catch {}
+}
+
+function setImage(url, label) {
+  imageDataUrl = url || "";
+  document.getElementById("thumbImg").src = imageDataUrl;
+  document.getElementById("thumbLabel").textContent = label || "Screen capture attached";
+  document.getElementById("thumbRow").style.display = imageDataUrl ? "flex" : "none";
+}
+function clearImage() { setImage("", ""); }
+
+async function snapScreen() {
+  const r = await fetch("/api/capture/screen", {method: "POST"}).then(x => x.json());
+  if (r.ok && r.data_url) {
+    setImage(r.data_url, "Visual Intelligence capture");
+    const inp = document.getElementById("promptInp");
+    if (!inp.value.trim()) inp.value = "Explain what is on my screen and help me with it.";
+    inp.focus();
+  }
+}
+
+function toggleMic() {
+  isRecording = !isRecording;
+  document.getElementById("micBtn").classList.toggle("rec", isRecording);
+  postSwift({action: isRecording ? "voiceStart" : "voiceStop"});
+}
+
+window.onVoiceTranscript = function(text, isFinal) {
+  const inp = document.getElementById("promptInp");
+  if (text) inp.value = text;
+  if (isFinal) {
+    isRecording = false;
+    document.getElementById("micBtn").classList.remove("rec");
+  }
+};
+
+window.hudLoad = function(payload) {
+  loadEngines();
+  const mode = (payload && payload.mode) || "ask";
+  contextText = (payload && payload.text) || "";
+  document.getElementById("writingPills").style.display = (mode === "writing" || mode === "inspect") ? "flex" : "none";
+  document.getElementById("docsChk").checked = mode === "ask";
+  if (payload && payload.image_data_url) setImage(payload.image_data_url, payload.image_label || "Screen capture");
+  else if (mode !== "visual") clearImage();
+
+  const inp = document.getElementById("promptInp");
+  inp.value = (payload && payload.prompt) || "";
+  if (mode === "writing" && contextText) {
+    document.getElementById("outBox").innerHTML = `<span class="muted">Selection loaded (${contextText.length} chars). Pick a Writing Tool above or type an instruction.</span>`;
+  } else if (!inp.value) {
+    document.getElementById("outBox").innerHTML = `<span class="muted">Ready. Type a question or click 📷 / 🎤.</span>`;
+  }
+  inp.focus();
+  if (payload && payload.auto_run && (inp.value || contextText)) {
+    if (payload.tool) runTool(payload.tool);
+    else runAsk();
+  }
+};
+
+function stopRun() {
+  if (activeAbort) { activeAbort.abort(); activeAbort = null; }
+  document.getElementById("askBtn").style.display = "inline-block";
+  document.getElementById("stopBtn").style.display = "none";
+}
+
+function runTool(tool) {
+  const map = {
+    proofread: "Fix grammar, spelling, and punctuation only. Output ONLY the corrected text:\n\n",
+    rewrite: "Rewrite clearly and professionally. Output ONLY the rewritten text:\n\n",
+    concise: "Make this shorter and clearer. Output ONLY the shortened text:\n\n",
+    summarize: "Summarize the key points concisely:\n\n",
+    translate: "Translate cleanly between English and Vietnamese. Output ONLY the translation:\n\n",
+    explain: "Explain this code or text and point out any bugs or fixes:\n\n"
+  };
+  const src = contextText || document.getElementById("promptInp").value.trim();
+  if (!src) return;
+  execute((map[tool] || "") + src, false, document.getElementById("engineSel").value);
+}
+
+function runAsk() {
+  const p = document.getElementById("promptInp").value.trim();
+  let full = p;
+  if (contextText && p) full = `${p}\n\n${contextText}`;
+  else if (!full && imageDataUrl) full = "Explain what is shown in this image.";
+  if (!full) return;
+  execute(full, document.getElementById("docsChk").checked, document.getElementById("engineSel").value);
+}
+
+function retryWithCloud() {
+  if (!defaultCloudId || !lastPrompt) return;
+  execute(lastPrompt, document.getElementById("docsChk").checked, defaultCloudId);
+}
+
+async function execute(prompt, useDocs, providerId) {
+  stopRun();
+  lastPrompt = prompt;
+  lastOut = "";
+  const out = document.getElementById("outBox");
+  out.innerHTML = '<span class="muted">Thinking…</span>';
+  document.getElementById("statsLbl").textContent = "";
+  document.getElementById("askBtn").style.display = "none";
+  document.getElementById("stopBtn").style.display = "inline-block";
+
+  activeAbort = new AbortController();
+  let acc = "";
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        prompt, image_data_url: imageDataUrl, use_docs: useDocs, think: false,
+        save_chat: false, backend: "auto", provider_id: providerId || ""
+      }),
+      signal: activeAbort.signal
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const frames = buf.split("\n\n");
+      buf = frames.pop();
+      for (const frame of frames) {
+        let ev = "message", dataLine = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) ev = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+        }
+        if (!dataLine) continue;
+        const d = JSON.parse(dataLine);
+        if (ev === "content") {
+          acc += d.text || "";
+          out.innerHTML = renderLite(acc);
+          out.scrollTop = out.scrollHeight;
+        } else if (ev === "stats") {
+          document.getElementById("statsLbl").textContent = `${d.tps} tok/s · ${d.elapsed_s}s · ${d.backend || ""}`;
+        } else if (ev === "error") {
+          out.innerHTML = `<span style="color:var(--danger);font-weight:600">Error: ${escapeHtml(d.error || "Failed")}</span>`;
+        }
+      }
+    }
+    lastOut = acc.trim();
+  } catch (e) {
+    if (e.name !== "AbortError") out.innerHTML = `<span style="color:var(--danger)">${escapeHtml(String(e))}</span>`;
+  } finally {
+    activeAbort = null;
+    document.getElementById("askBtn").style.display = "inline-block";
+    document.getElementById("stopBtn").style.display = "none";
+  }
+}
+
+async function copyOut() {
+  if (!lastOut) return;
+  await fetch("/api/clipboard/copy", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text: lastOut})
+  });
+}
+
+document.getElementById("promptInp").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); runAsk(); }
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { e.preventDefault(); hideHud(); }
+});
+loadEngines();
+</script>
+</body>
+</html>
