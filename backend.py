@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -119,6 +120,10 @@ class SettingsStore:
             "idle_sleep_batt_min": 1,
             "auto_wake": True,
             "default_engine": "local",
+            "voice_engine": "apple",
+            "voice_language": "",
+            "whisper_model_path": "",
+            "tinyasr_cmd": "",
         }
         with self._lock:
             if self.path.exists():
@@ -133,7 +138,11 @@ class SettingsStore:
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         cur = self.get()
-        for k in ("idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "default_engine"):
+        allowed = (
+            "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "default_engine",
+            "voice_engine", "voice_language", "whisper_model_path", "tinyasr_cmd",
+        )
+        for k in allowed:
             if k in patch:
                 cur[k] = patch[k]
         with self._lock:
@@ -1003,7 +1012,166 @@ def get_full_status(
         "providers": pstore.list_providers(mask_keys=True),
         "provider_presets": cloud_client.PROVIDER_PRESETS,
         "settings": settings_store.get(),
+        "voice": get_voice_status(runtime, pstore, settings_store),
     }
+
+
+def _find_external_bin(names: tuple[str, ...]) -> str:
+    extra_dirs = [
+        DEFAULT_SUPPORT_DIR / "bin",
+        Path.home() / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    for d in extra_dirs:
+        for name in names:
+            cand = d / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def find_whisper_models(models_dir: Path) -> list[dict[str, str]]:
+    search_dirs = [
+        models_dir,
+        DEFAULT_MODELS_DIR,
+        Path.home() / "Models",
+        Path.home() / "models",
+        Path.home() / ".local" / "share" / "whisper",
+        Path("/opt/homebrew/share/whisper-cpp"),
+        Path("/usr/local/share/whisper-cpp"),
+    ]
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("ggml-*.bin")):
+            resolved = str(f.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            found.append({
+                "name": f.name,
+                "path": resolved,
+                "size_mb": f"{f.stat().st_size / (1024**2):.0f}",
+            })
+    return found
+
+
+def get_voice_status(
+    runtime: RuntimeState,
+    pstore: cloud_client.ProviderStore,
+    settings_store: SettingsStore,
+) -> dict[str, Any]:
+    cfg = settings_store.get()
+    whisper_bin = _find_external_bin(("whisper-cli", "whisper-cpp"))
+    whisper_models = find_whisper_models(runtime.models_dir)
+    tinyasr_bin = _find_external_bin(("tinyasr-cli", "tinyasr"))
+    tinyasr_cmd = str(cfg.get("tinyasr_cmd", "")).strip()
+    providers = pstore.list_providers(mask_keys=False)
+    cloud_whisper = any(p.get("preset") in ("openai", "groq") and p.get("api_key") for p in providers)
+    return {
+        "apple_available": sys.platform == "darwin",
+        "whisper_bin": whisper_bin,
+        "whisper_models": whisper_models,
+        "tinyasr_bin": tinyasr_bin,
+        "tinyasr_configured": bool(tinyasr_bin or tinyasr_cmd),
+        "cloud_whisper_ready": cloud_whisper,
+    }
+
+
+def transcribe_voice_wav(
+    wav_path: str,
+    engine: str,
+    language: str,
+    runtime: RuntimeState,
+    pstore: cloud_client.ProviderStore,
+    settings_store: SettingsStore,
+) -> tuple[bool, str]:
+    """Transcribe a recorded 16kHz mono WAV via external user-installed CLI or Cloud Whisper."""
+    wav = Path(wav_path).expanduser()
+    if not wav.is_file():
+        return False, "Recorded audio file not found."
+
+    cfg = settings_store.get()
+    chosen = (engine or cfg.get("voice_engine") or "whisper").strip().lower()
+    lang = (language or cfg.get("voice_language") or "").strip()
+
+    try:
+        if chosen == "whisper":
+            wbin = _find_external_bin(("whisper-cli", "whisper-cpp"))
+            if not wbin:
+                return False, "whisper-cli not found. Install it externally (e.g. brew install whisper-cpp)."
+            model_override = str(cfg.get("whisper_model_path", "")).strip()
+            models = find_whisper_models(runtime.models_dir)
+            model_path = model_override if (model_override and Path(model_override).expanduser().is_file()) else (models[0]["path"] if models else "")
+            if not model_path:
+                return False, "No whisper ggml-*.bin model found. Place one in ~/Library/Application Support/LocalAI/models/."
+            cmd = [wbin, "-m", model_path, "-f", str(wav), "--no-timestamps", "-nt"]
+            if lang:
+                cmd.extend(["-l", lang.split("-")[0].lower()])
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+            text = res.stdout.strip()
+            if res.returncode == 0 and text:
+                return True, text
+            err = (res.stderr or res.stdout or "").strip()[-240:]
+            return False, f"whisper-cli failed: {err or 'no speech detected'}"
+
+        if chosen == "tinyasr":
+            custom_cmd = str(cfg.get("tinyasr_cmd", "")).strip()
+            if custom_cmd:
+                parts = shlex.split(custom_cmd)
+                if not parts:
+                    return False, "Empty tinyasr-cli command."
+                short_lang = lang.split("-")[0].lower() if lang else ""
+                has_wav = any("{wav}" in p for p in parts)
+                cmd = [p.replace("{wav}", str(wav)).replace("{lang}", short_lang) for p in parts]
+                if not has_wav:
+                    cmd.append(str(wav))
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+            else:
+                tbin = _find_external_bin(("tinyasr-cli", "tinyasr"))
+                if not tbin:
+                    return False, "tinyasr-cli not found. Build/install your external CLI in ~/.local/bin or set its command in Settings."
+                cmd = [tbin, str(wav)]
+                if lang:
+                    lang_cmd = [tbin, "--lang", lang.split("-")[0].lower(), str(wav)]
+                    res = subprocess.run(lang_cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                    if res.returncode != 0 and not res.stdout.strip():
+                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                else:
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+            text = res.stdout.strip()
+            if res.returncode == 0 and text:
+                return True, text
+            err = (res.stderr or res.stdout or "").strip()[-240:]
+            return False, f"tinyasr-cli failed: {err or 'no speech detected'}"
+
+        if chosen == "cloud":
+            provs = pstore.list_providers(mask_keys=False)
+            candidates = [p for p in provs if p.get("preset") in ("openai", "groq") and p.get("api_key")]
+            candidates.sort(key=lambda p: 0 if p.get("is_default") else 1)
+            if not candidates:
+                return False, "Add an OpenAI or Groq provider in Settings → Cloud Providers to use Cloud Whisper."
+            text = cloud_client.transcribe_audio_cloud(candidates[0], str(wav))
+            return (True, text) if text else (False, "No speech detected.")
+
+        return False, f"Unsupported external voice engine: {chosen}"
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        try:
+            tmp_root = Path(tempfile.gettempdir()).resolve()
+            resolved_wav = wav.resolve()
+            if resolved_wav.parent == tmp_root and resolved_wav.name.startswith("localai-voice-"):
+                resolved_wav.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _resize_png_with_sips(png_path: str, max_dim: int = 1600) -> None:
@@ -1272,6 +1440,19 @@ def make_handler(
 
             if path == "/api/settings":
                 self._send_json(settings_store.update(self._read_json()))
+                return
+
+            if path == "/api/voice/transcribe":
+                b = self._read_json()
+                ok, result = transcribe_voice_wav(
+                    wav_path=str(b.get("wav_path", "")),
+                    engine=str(b.get("engine", "")),
+                    language=str(b.get("language", "")),
+                    runtime=runtime,
+                    pstore=pstore,
+                    settings_store=settings_store,
+                )
+                self._send_json({"ok": ok, "text": result if ok else "", "error": "" if ok else result})
                 return
 
             if path == "/api/system/launch-agent":

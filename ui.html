@@ -589,6 +589,58 @@
             <div class="search-preview" id="docsSearchOut">Add a folder to search notes, PDFs, and documents offline.</div>
           </div>
 
+          <!-- Voice Input -->
+          <div class="card">
+            <div class="card-hdr">
+              <div>
+                <div class="card-title">Voice Input</div>
+                <div class="muted" id="voiceStatusLine">Apple Speech (Built-in)</div>
+              </div>
+            </div>
+            <div class="kv-row">
+              <div>
+                <div><b>Speech Engine</b></div>
+                <div class="muted">Apple Speech is built in. Optional external CLIs are auto-detected and never bundled.</div>
+              </div>
+              <div class="bar-row">
+                <select class="sel" id="voiceEngineSel" onchange="onVoiceEngineChange()">
+                  <option value="apple">Apple Speech (Built-in)</option>
+                  <option value="whisper">Local whisper-cli (External)</option>
+                  <option value="tinyasr">Local tinyasr-cli (External)</option>
+                  <option value="cloud">Cloud Whisper (OpenAI / Groq)</option>
+                </select>
+                <select class="sel" id="voiceLangSel" onchange="saveVoiceSettings()">
+                  <option value="">System / Auto</option>
+                  <option value="en-US">English</option>
+                  <option value="vi-VN">Vietnamese</option>
+                  <option value="zh-CN">Chinese</option>
+                  <option value="ja-JP">Japanese</option>
+                  <option value="ko-KR">Korean</option>
+                  <option value="fr-FR">French</option>
+                  <option value="de-DE">German</option>
+                  <option value="es-ES">Spanish</option>
+                </select>
+              </div>
+            </div>
+            <div class="kv-row" id="whisperModelRow" style="display:none">
+              <div>
+                <div><b>Whisper Model</b></div>
+                <div class="muted">Detected ggml-*.bin models for user-installed whisper-cli.</div>
+              </div>
+              <select class="sel" id="whisperModelSel" style="max-width:260px" onchange="saveVoiceSettings()"></select>
+            </div>
+            <div class="kv-row" id="tinyasrCmdRow" style="display:none">
+              <div>
+                <div><b>External CLI Command (Optional)</b></div>
+                <div class="muted">Leave blank to auto-detect <code>tinyasr-cli</code> in PATH, or enter e.g. <code>tinyasr-cli --lang {lang} {wav}</code>.</div>
+              </div>
+              <div class="bar-row">
+                <input class="sel" id="tinyasrCmdInp" placeholder="Auto-detect tinyasr-cli" style="width:240px">
+                <button class="btn pill" onclick="saveVoiceSettings()">Save</button>
+              </div>
+            </div>
+          </div>
+
           <!-- System Integration -->
           <div class="card">
             <div class="card-hdr">
@@ -1429,6 +1481,44 @@ async function refreshStatus() {
       document.getElementById("sleepBattInp").value = cfg.idle_sleep_batt_min ?? 1;
     }
 
+    // Voice settings & external CLI detection
+    const vEng = cfg.voice_engine || "apple";
+    const vLang = cfg.voice_language || "";
+    document.getElementById("voiceEngineSel").value = vEng;
+    document.getElementById("voiceLangSel").value = vLang;
+    if (document.activeElement !== document.getElementById("tinyasrCmdInp")) {
+      document.getElementById("tinyasrCmdInp").value = cfg.tinyasr_cmd || "";
+    }
+    const v = st.voice || {};
+    const vParts = [
+      "Apple Speech: Built-in",
+      `whisper-cli: ${v.whisper_bin ? "Detected" : "Not installed"}`,
+      `tinyasr-cli: ${v.tinyasr_configured ? "Detected" : "Not installed"}`,
+      `Cloud Whisper: ${v.cloud_whisper_ready ? "Ready" : "Not configured"}`
+    ];
+    document.getElementById("voiceStatusLine").textContent = vParts.join(" · ");
+
+    const wSel = document.getElementById("whisperModelSel");
+    wSel.innerHTML = "";
+    const wModels = v.whisper_models || [];
+    if (wModels.length) {
+      for (const wm of wModels) {
+        const o = document.createElement("option");
+        o.value = wm.path;
+        o.textContent = `${wm.name} (${wm.size_mb} MB)`;
+        wSel.appendChild(o);
+      }
+      if (cfg.whisper_model_path && [...wSel.options].some(o => o.value === cfg.whisper_model_path)) {
+        wSel.value = cfg.whisper_model_path;
+      }
+    } else {
+      const o = document.createElement("option");
+      o.value = "";
+      o.textContent = "No ggml-*.bin model found";
+      wSel.appendChild(o);
+    }
+    updateVoiceFieldVisibility();
+
     const fl = document.getElementById("folderList");
     fl.innerHTML = "";
     for (const folder of ds.folders) {
@@ -1568,13 +1658,47 @@ async function savePowerSettings() {
   toast("Settings saved");
 }
 
+function updateVoiceFieldVisibility() {
+  const eng = document.getElementById("voiceEngineSel").value;
+  document.getElementById("whisperModelRow").style.display = eng === "whisper" ? "flex" : "none";
+  document.getElementById("tinyasrCmdRow").style.display = eng === "tinyasr" ? "flex" : "none";
+}
+
+function onVoiceEngineChange() {
+  updateVoiceFieldVisibility();
+  saveVoiceSettings();
+}
+
+async function saveVoiceSettings() {
+  const payload = {
+    voice_engine: document.getElementById("voiceEngineSel").value,
+    voice_language: document.getElementById("voiceLangSel").value,
+    whisper_model_path: document.getElementById("whisperModelSel").value || "",
+    tinyasr_cmd: document.getElementById("tinyasrCmdInp").value.trim()
+  };
+  await fetch("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+  });
+  toast("Voice settings saved");
+  refreshStatus();
+}
+
 function toggleVoiceMic() {
   voiceRecording = !voiceRecording;
   document.getElementById("askMicBtn").classList.toggle("rec", voiceRecording);
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) {
-    window.webkit.messageHandlers.localai.postMessage({action: voiceRecording ? "voiceStart" : "voiceStop"});
+    if (voiceRecording) {
+      const cfg = (statusData && statusData.settings) || {};
+      window.webkit.messageHandlers.localai.postMessage({
+        action: "voiceStart",
+        engine: cfg.voice_engine || "apple",
+        language: cfg.voice_language || ""
+      });
+    } else {
+      window.webkit.messageHandlers.localai.postMessage({action: "voiceStop"});
+    }
   } else {
-    toast("Voice dictation is available inside the native macOS app");
+    toast("Voice input is available inside the native macOS app");
     voiceRecording = false;
     document.getElementById("askMicBtn").classList.remove("rec");
   }
@@ -1589,6 +1713,12 @@ window.onVoiceTranscript = function(text, isFinal) {
     voiceRecording = false;
     document.getElementById("askMicBtn").classList.remove("rec");
   }
+};
+
+window.onVoiceError = function(msg) {
+  voiceRecording = false;
+  document.getElementById("askMicBtn").classList.remove("rec");
+  if (msg) toast(msg);
 };
 
 /* Swift Bridge Globals */

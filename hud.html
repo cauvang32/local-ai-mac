@@ -142,6 +142,8 @@ let lastPrompt = "";
 let lastOut = "";
 let defaultCloudId = "";
 let hasIndexedFiles = false;
+let voiceEngine = "apple";
+let voiceLanguage = "";
 let isRecording = false;
 
 function postSwift(msg) {
@@ -183,6 +185,9 @@ async function loadEngines() {
     document.getElementById("cloudRetryBtn").style.display = defaultCloudId ? "inline-flex" : "none";
     hasIndexedFiles = !!(st.docs_stats && st.docs_stats.file_count > 0);
     document.getElementById("docsWrap").style.display = hasIndexedFiles ? "inline-flex" : "none";
+    const cfg = st.settings || {};
+    voiceEngine = cfg.voice_engine || "apple";
+    voiceLanguage = cfg.voice_language || "";
   } catch {}
 }
 
@@ -207,7 +212,11 @@ async function snapScreen() {
 function toggleMic() {
   isRecording = !isRecording;
   document.getElementById("micBtn").classList.toggle("rec", isRecording);
-  postSwift({action: isRecording ? "voiceStart" : "voiceStop"});
+  if (isRecording) {
+    postSwift({action: "voiceStart", engine: voiceEngine, language: voiceLanguage});
+  } else {
+    postSwift({action: "voiceStop"});
+  }
 }
 
 window.onVoiceTranscript = function(text, isFinal) {
@@ -216,6 +225,14 @@ window.onVoiceTranscript = function(text, isFinal) {
   if (isFinal) {
     isRecording = false;
     document.getElementById("micBtn").classList.remove("rec");
+  }
+};
+
+window.onVoiceError = function(msg) {
+  isRecording = false;
+  document.getElementById("micBtn").classList.remove("rec");
+  if (msg) {
+    document.getElementById("outBox").innerHTML = `<span style="color:var(--danger)">${escapeHtml(msg)}</span>`;
   }
 };
 

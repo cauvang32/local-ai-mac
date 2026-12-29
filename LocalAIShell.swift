@@ -111,10 +111,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var hotKeyHandler: EventHandlerRef?
 
-    // Native Apple Speech Recognition
+    // Native Apple Speech Recognition + Optional External CLI WAV Recording
     private let audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var audioRecorder: AVAudioRecorder?
+    private var recordingWavURL: URL?
+    private var activeVoiceEngine: String = "apple"
+    private var activeVoiceLanguage: String = ""
     private weak var voiceTargetWebView: WKWebView?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -583,20 +587,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             showMainWindow()
         case "voiceStart":
             voiceTargetWebView = message.webView
-            startVoiceRecognition()
+            let engine = (dict["engine"] as? String) ?? "apple"
+            let language = (dict["language"] as? String) ?? ""
+            startVoiceInput(engine: engine, language: language)
         case "voiceStop":
-            stopVoiceRecognition()
+            stopVoiceInput()
         default:
             break
         }
     }
 
-    private func startVoiceRecognition() {
-        stopVoiceRecognition()
-        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
-            guard let self = self, auth == .authorized else { return }
+    private func emitVoiceTranscript(_ text: String, isFinal: Bool) {
+        if let encoded = try? JSONSerialization.data(withJSONObject: [text]),
+           let arrStr = String(data: encoded, encoding: .utf8) {
+            let fin = isFinal ? "true" : "false"
             DispatchQueue.main.async {
-                guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else { return }
+                self.voiceTargetWebView?.evaluateJavaScript(
+                    "window.onVoiceTranscript && window.onVoiceTranscript((\(arrStr))[0], \(fin))",
+                    completionHandler: nil
+                )
+            }
+        }
+    }
+
+    private func emitVoiceError(_ message: String) {
+        if let encoded = try? JSONSerialization.data(withJSONObject: [message]),
+           let arrStr = String(data: encoded, encoding: .utf8) {
+            DispatchQueue.main.async {
+                self.voiceTargetWebView?.evaluateJavaScript(
+                    "window.onVoiceError && window.onVoiceError((\(arrStr))[0])",
+                    completionHandler: nil
+                )
+            }
+        }
+    }
+
+    private func startVoiceInput(engine: String, language: String) {
+        stopVoiceRecognition()
+        activeVoiceEngine = engine
+        activeVoiceLanguage = language
+        if engine == "apple" || engine.isEmpty {
+            startAppleSpeech(language: language)
+        } else {
+            startWavRecording()
+        }
+    }
+
+    private func stopVoiceInput() {
+        if let recorder = audioRecorder {
+            recorder.stop()
+            audioRecorder = nil
+            if let wavURL = recordingWavURL {
+                recordingWavURL = nil
+                transcribeRecordedWav(wavURL: wavURL, engine: activeVoiceEngine, language: activeVoiceLanguage)
+                return
+            }
+        }
+        stopVoiceRecognition()
+    }
+
+    private func startAppleSpeech(language: String) {
+        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
+            guard let self = self else { return }
+            guard auth == .authorized else {
+                self.emitVoiceError("Speech Recognition permission is required in System Settings.")
+                return
+            }
+            DispatchQueue.main.async {
+                let recognizer: SFSpeechRecognizer? = language.isEmpty
+                    ? SFSpeechRecognizer()
+                    : (SFSpeechRecognizer(locale: Locale(identifier: language)) ?? SFSpeechRecognizer())
+                guard let recognizer = recognizer, recognizer.isAvailable else {
+                    self.emitVoiceError("Apple Speech Recognition is currently unavailable.")
+                    return
+                }
                 let req = SFSpeechAudioBufferRecognitionRequest()
                 req.shouldReportPartialResults = true
                 if recognizer.supportsOnDeviceRecognition {
@@ -611,22 +675,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                     req.append(buffer)
                 }
                 self.audioEngine.prepare()
-                try? self.audioEngine.start()
+                do {
+                    try self.audioEngine.start()
+                } catch {
+                    self.emitVoiceError("Could not start microphone input.")
+                    self.stopVoiceRecognition()
+                    return
+                }
 
                 self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
                     guard let self = self else { return }
                     if let res = result {
-                        let txt = res.bestTranscription.formattedString
-                        if let encoded = try? JSONSerialization.data(withJSONObject: [txt]),
-                           let arrStr = String(data: encoded, encoding: .utf8) {
-                            let isFinal = res.isFinal ? "true" : "false"
-                            DispatchQueue.main.async {
-                                self.voiceTargetWebView?.evaluateJavaScript(
-                                    "window.onVoiceTranscript && window.onVoiceTranscript((\(arrStr))[0], \(isFinal))",
-                                    completionHandler: nil
-                                )
-                            }
-                        }
+                        self.emitVoiceTranscript(res.bestTranscription.formattedString, isFinal: res.isFinal)
                         if res.isFinal {
                             self.stopVoiceRecognition()
                         }
@@ -638,7 +698,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         }
     }
 
+    private func startWavRecording() {
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+            guard let self = self else { return }
+            guard granted else {
+                self.emitVoiceError("Microphone permission is required in System Settings.")
+                return
+            }
+            DispatchQueue.main.async {
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("localai-voice-\(UUID().uuidString).wav")
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                    AVSampleRateKey: 16000.0,
+                    AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsFloatKey: false,
+                ]
+                do {
+                    let rec = try AVAudioRecorder(url: tmpURL, settings: settings)
+                    rec.prepareToRecord()
+                    guard rec.record() else {
+                        self.emitVoiceError("Could not start audio recording.")
+                        return
+                    }
+                    self.audioRecorder = rec
+                    self.recordingWavURL = tmpURL
+                } catch {
+                    self.emitVoiceError("Microphone recording failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func transcribeRecordedWav(wavURL: URL, engine: String, language: String) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/voice/transcribe") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 65
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "wav_path": wavURL.path,
+            "engine": engine,
+            "language": language,
+        ])
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            guard let self = self else { return }
+            if let err = err {
+                self.emitVoiceError(err.localizedDescription)
+                return
+            }
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                self.emitVoiceError("Voice transcription failed.")
+                return
+            }
+            if let ok = obj["ok"] as? Bool, ok, let txt = obj["text"] as? String {
+                self.emitVoiceTranscript(txt, isFinal: true)
+            } else {
+                let msg = (obj["error"] as? String) ?? "Voice transcription failed."
+                self.emitVoiceError(msg)
+            }
+        }.resume()
+    }
+
     private func stopVoiceRecognition() {
+        if let rec = audioRecorder {
+            rec.stop()
+            audioRecorder = nil
+        }
+        if let wav = recordingWavURL {
+            try? FileManager.default.removeItem(at: wav)
+            recordingWavURL = nil
+        }
         if audioEngine.isRunning {
             audioEngine.stop()
             audioEngine.inputNode.removeTap(onBus: 0)
