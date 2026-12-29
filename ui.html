@@ -3,298 +3,358 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Local AI — macOS Tahoe + NullMoth</title>
+<title>Local AI</title>
 <style>
   :root {
-    --bg: rgba(245, 246, 249, 0.78);
-    --sidebar: rgba(235, 237, 242, 0.72);
-    --surface: rgba(255, 255, 255, 0.86);
+    --bg: rgba(246, 246, 248, 0.80);
+    --sidebar: rgba(238, 239, 243, 0.72);
+    --surface: rgba(255, 255, 255, 0.88);
     --surface-solid: #ffffff;
-    --border: rgba(0, 0, 0, 0.09);
-    --text: #1c1c1e;
+    --border: rgba(0, 0, 0, 0.08);
+    --border-strong: rgba(0, 0, 0, 0.13);
+    --text: #1d1d1f;
     --muted: #6e6e73;
     --accent: #007aff;
-    --accent-soft: rgba(0, 122, 255, 0.12);
+    --accent-soft: rgba(0, 122, 255, 0.11);
+    --user-bubble: rgba(0, 122, 255, 0.10);
     --danger: #ff3b30;
     --green: #28cd41;
     --amber: #ff9f0a;
-    --code-bg: #f3f5f8;
-    --code-hdr: #e8ecf2;
-    --shadow: 0 4px 18px rgba(0, 0, 0, 0.06);
+    --code-bg: #f3f4f6;
+    --code-hdr: #eaecf0;
+    --shadow: 0 2px 12px rgba(0, 0, 0, 0.05);
+    --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.22);
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: rgba(22, 22, 25, 0.72);
-      --sidebar: rgba(28, 28, 32, 0.68);
-      --surface: rgba(38, 38, 43, 0.82);
-      --surface-solid: #26262b;
-      --border: rgba(255, 255, 255, 0.11);
+      --bg: rgba(24, 24, 28, 0.76);
+      --sidebar: rgba(30, 30, 34, 0.70);
+      --surface: rgba(40, 40, 46, 0.84);
+      --surface-solid: #26262c;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.15);
       --text: #f5f5f7;
-      --muted: #9a9aa0;
+      --muted: #98989d;
       --accent: #0a84ff;
       --accent-soft: rgba(10, 132, 255, 0.18);
+      --user-bubble: rgba(10, 132, 255, 0.18);
       --danger: #ff453a;
       --green: #30d158;
       --amber: #ffd60a;
-      --code-bg: #141418;
+      --code-bg: #151519;
       --code-hdr: #1e1e24;
-      --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+      --shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+      --shadow-lg: 0 20px 54px rgba(0, 0, 0, 0.50);
     }
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; height: 100%; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
-    font-size: 13.5px; line-height: 1.5; -webkit-font-smoothing: antialiased;
+    font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased;
   }
   .shell { display: flex; height: 100vh; overflow: hidden; }
+  button, select, input, textarea { font-family: inherit; }
 
-  /* Left Sidebar */
+  /* Sidebar */
   .sidebar {
-    width: 256px; flex-shrink: 0; display: flex; flex-direction: column;
+    width: 244px; flex-shrink: 0; display: flex; flex-direction: column;
     background: var(--sidebar); border-right: 1px solid var(--border);
-    padding: 38px 10px 10px; gap: 8px; transition: width 0.18s ease, padding 0.18s ease;
+    padding: 40px 10px 12px; gap: 10px;
+    transition: width 0.18s ease, padding 0.18s ease, opacity 0.15s ease;
   }
-  .sidebar.collapsed { width: 0; padding: 0; overflow: hidden; border-right: 0; }
-  .nav-group { display: flex; flex-direction: column; gap: 3px; }
+  .sidebar.collapsed { width: 0; padding: 0; opacity: 0; overflow: hidden; border-right: 0; }
+  .btn-new {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px 12px; font-weight: 500; font-size: 13px;
+    cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+  }
+  .btn-new:hover { border-color: var(--border-strong); filter: brightness(0.98); }
+  .nav-group { display: flex; flex-direction: column; gap: 2px; }
   .nav-item {
     display: flex; align-items: center; gap: 8px; padding: 7px 10px;
-    border-radius: 9px; border: 0; background: transparent; color: var(--text);
+    border-radius: 8px; border: 0; background: transparent; color: var(--text);
     font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; width: 100%;
   }
-  .nav-item:hover { background: rgba(128, 128, 128, 0.12); }
+  .nav-item:hover { background: rgba(128, 128, 128, 0.10); }
   .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .btn-new {
-    background: var(--accent); color: #fff; border: 0; border-radius: 9px;
-    padding: 8px 12px; font-weight: 600; font-size: 13px; cursor: pointer;
-    display: flex; align-items: center; justify-content: center; gap: 6px;
-  }
-  .btn-new:hover { filter: brightness(1.06); }
   .side-search {
     width: 100%; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--surface); color: var(--text); padding: 6px 9px; font-size: 12.5px; outline: none;
+    background: var(--surface); color: var(--text); padding: 6px 10px;
+    font-size: 12.5px; outline: none;
   }
+  .side-search:focus { border-color: var(--accent); }
   .thread-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
   .thread-row {
-    display: flex; align-items: center; gap: 4px; padding: 6px 8px;
+    display: flex; align-items: center; gap: 4px; padding: 6px 9px;
     border-radius: 8px; cursor: pointer; font-size: 12.5px; color: var(--text);
   }
-  .thread-row:hover { background: rgba(128, 128, 128, 0.11); }
-  .thread-row.active { background: var(--surface); box-shadow: 0 1px 4px rgba(0,0,0,0.06); font-weight: 600; }
+  .thread-row:hover { background: rgba(128, 128, 128, 0.09); }
+  .thread-row.active { background: var(--surface); box-shadow: 0 1px 3px rgba(0,0,0,0.05); font-weight: 500; }
   .thread-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .thread-act {
     opacity: 0; border: 0; background: transparent; color: var(--muted);
     padding: 2px 5px; font-size: 11px; border-radius: 5px; cursor: pointer;
   }
   .thread-row:hover .thread-act { opacity: 1; }
-  .thread-act:hover { background: rgba(128, 128, 128, 0.18); color: var(--text); }
-  .side-footer {
-    border-top: 1px solid var(--border); padding-top: 8px;
-    display: flex; flex-direction: column; gap: 6px;
+  .thread-act:hover { background: rgba(128, 128, 128, 0.16); color: var(--text); }
+
+  .side-status {
+    border-top: 1px solid var(--border); padding: 10px 4px 2px;
+    display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted);
+    cursor: pointer;
   }
-  .gpu-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-    padding: 8px 10px; font-size: 11.5px; display: flex; flex-direction: column; gap: 5px;
-  }
-  .gpu-row { display: flex; align-items: center; gap: 6px; font-weight: 600; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
+  .side-status:hover { color: var(--text); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
   .dot.on { background: var(--green); }
+  .side-status-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* Workspace */
   .workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .topbar {
-    height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 8px;
+    height: 46px; flex-shrink: 0; display: flex; align-items: center; gap: 8px;
     padding: 0 14px; border-bottom: 1px solid var(--border);
     -webkit-app-region: drag;
   }
   .topbar button, .topbar select { -webkit-app-region: no-drag; }
   .spacer { flex: 1; }
-  button, select, input, textarea { font-family: inherit; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+
   .btn {
     border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    padding: 5px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 500; cursor: pointer;
+    padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
   }
-  .btn:hover:not(:disabled) { filter: brightness(0.95); }
+  .btn:hover:not(:disabled) { filter: brightness(0.96); }
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
   .btn.danger { background: var(--danger); border-color: transparent; color: #fff; }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 5px 8px; }
+  .btn.ghost:hover:not(:disabled) { background: rgba(128, 128, 128, 0.11); color: var(--text); filter: none; }
+  .btn.pill { border-radius: 999px; padding: 5px 12px; }
+  .btn.icon {
+    width: 30px; height: 30px; padding: 0; justify-content: center;
+    border-radius: 50%; border-color: transparent; background: transparent; color: var(--muted);
+  }
+  .btn.icon:hover { background: rgba(128, 128, 128, 0.13); color: var(--text); }
+  .btn.send { background: var(--accent); color: #fff; border-color: transparent; }
+  .btn.send:hover { filter: brightness(1.08); color: #fff; }
+  .btn.rec { background: var(--danger); color: #fff; border-color: transparent; }
+
   .sel {
     border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    padding: 5px 9px; border-radius: 8px; font-size: 12.5px; outline: none;
+    padding: 5px 10px; border-radius: 8px; font-size: 12.5px; outline: none;
+  }
+  .sel:focus { border-color: var(--accent); }
+  .engine-sel {
+    border-radius: 999px; padding: 5px 12px; font-weight: 500;
+    background: var(--surface); border: 1px solid var(--border);
   }
 
-  /* Smart Setup Banner */
+  /* Subtle setup notice */
   .setup-banner {
-    margin: 10px 16px 0; padding: 10px 14px; border-radius: 11px;
-    background: var(--accent-soft); border: 1px solid rgba(10, 132, 255, 0.25);
-    display: none; align-items: center; gap: 12px; font-size: 12.5px;
+    max-width: 760px; width: calc(100% - 32px); margin: 12px auto 0;
+    padding: 10px 14px; border-radius: 12px; background: var(--surface);
+    border: 1px solid var(--border); display: none; align-items: center; gap: 12px;
+    font-size: 12.5px; box-shadow: var(--shadow);
   }
   .setup-banner.show { display: flex; }
 
   /* Views */
-  .view { display: none; flex: 1; min-height: 0; padding: 12px 16px 14px; flex-direction: column; gap: 10px; }
+  .view { display: none; flex: 1; min-height: 0; flex-direction: column; }
   .view.active { display: flex; }
 
-  /* Ask & Code */
-  .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .switch-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
-  .muted { color: var(--muted); font-size: 12px; }
-  .transcript {
-    flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px;
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 14px; box-shadow: var(--shadow);
+  /* Chat View */
+  .chat-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 24px 20px 16px;
   }
-  .welcome { max-width: 680px; margin: 22px auto; text-align: center; }
-  .welcome h2 { margin: 0 0 6px; font-size: 20px; font-weight: 700; }
+  .chat-inner { max-width: 760px; width: 100%; margin: 0 auto; }
+
+  .welcome {
+    max-width: 600px; margin: 9vh auto 0; text-align: center;
+  }
+  .welcome h1 {
+    margin: 0 0 8px; font-size: 28px; font-weight: 600; letter-spacing: -0.02em;
+  }
+  .welcome p { margin: 0 0 28px; color: var(--muted); font-size: 14px; }
   .starter-grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
-    gap: 10px; margin-top: 16px; text-align: left;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px; text-align: left;
   }
   .starter {
-    background: var(--surface-solid); border: 1px solid var(--border); border-radius: 11px;
-    padding: 11px 12px; cursor: pointer; transition: transform 0.1s;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 13px 15px; cursor: pointer; transition: border-color 0.14s, transform 0.12s;
   }
   .starter:hover { border-color: var(--accent); transform: translateY(-1px); }
-  .starter b { display: block; font-size: 13px; margin-bottom: 3px; }
-  .starter span { font-size: 12px; color: var(--muted); }
+  .starter b { display: block; font-size: 13.5px; font-weight: 600; margin-bottom: 3px; }
+  .starter span { font-size: 12.5px; color: var(--muted); line-height: 1.4; }
 
-  .msg { margin-bottom: 18px; }
-  .msg-hdr { font-size: 12px; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
-  .msg-hdr.user { color: var(--accent); }
-  .msg-hdr.asst { color: var(--green); }
-  .msg-sources { font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
-  .msg-think {
-    margin-bottom: 8px; font-size: 12px; color: var(--muted);
-    background: rgba(128, 128, 128, 0.08); border-radius: 8px; padding: 6px 10px;
+  .msg { margin-bottom: 22px; display: flex; flex-direction: column; }
+  .msg.user { align-items: flex-end; }
+  .msg-bubble {
+    max-width: 82%; padding: 10px 15px; border-radius: 18px 18px 6px 18px;
+    background: var(--user-bubble); color: var(--text); white-space: pre-wrap; word-break: break-word;
   }
-  .msg-think summary { cursor: pointer; font-weight: 600; }
+  .msg-attach-note { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .msg.asst { align-items: flex-start; }
+  .msg-asst-inner { width: 100%; }
+  .msg-sources { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .msg-think {
+    margin-bottom: 10px; font-size: 12.5px; color: var(--muted);
+    background: rgba(128, 128, 128, 0.08); border-radius: 10px; padding: 7px 11px;
+  }
+  .msg-think summary { cursor: pointer; font-weight: 500; }
   .msg-think pre { margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; }
-  .msg-stats { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .msg-foot {
+    display: flex; align-items: center; gap: 6px; margin-top: 8px; opacity: 0.78;
+  }
+  .msg-foot:hover { opacity: 1; }
+  .msg-stats { font-size: 11.5px; color: var(--muted); margin-left: auto; }
 
   .md-body { word-break: break-word; }
-  .md-body p { margin: 0 0 8px; }
+  .md-body p { margin: 0 0 10px; }
   .md-body p:last-child { margin-bottom: 0; }
-  .md-body h1, .md-body h2, .md-body h3 { margin: 10px 0 6px; line-height: 1.3; }
-  .md-body ul, .md-body ol { margin: 4px 0 8px 20px; padding: 0; }
-  .md-body blockquote { margin: 6px 0; padding: 4px 10px; border-left: 3px solid var(--accent); color: var(--muted); }
-  .md-body table { border-collapse: collapse; margin: 8px 0; width: 100%; font-size: 12.5px; }
-  .md-body th, .md-body td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; }
-  .md-body th { background: rgba(128, 128, 128, 0.1); }
+  .md-body h1, .md-body h2, .md-body h3 { margin: 14px 0 6px; line-height: 1.3; font-weight: 600; }
+  .md-body ul, .md-body ol { margin: 4px 0 10px 20px; padding: 0; }
+  .md-body li { margin-bottom: 3px; }
+  .md-body blockquote { margin: 8px 0; padding: 4px 12px; border-left: 3px solid var(--accent); color: var(--muted); }
+  .md-body table { border-collapse: collapse; margin: 10px 0; width: 100%; font-size: 13px; }
+  .md-body th, .md-body td { border: 1px solid var(--border); padding: 6px 9px; text-align: left; }
+  .md-body th { background: rgba(128, 128, 128, 0.08); font-weight: 600; }
   .md-body code {
     font-family: "SF Mono", Menlo, Monaco, monospace; font-size: 12.5px;
     background: var(--code-bg); padding: 1px 5px; border-radius: 5px;
   }
   .code-wrap {
-    margin: 8px 0; border-radius: 10px; overflow: hidden;
+    margin: 10px 0; border-radius: 11px; overflow: hidden;
     border: 1px solid var(--border); background: var(--code-bg);
   }
   .code-head {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 5px 10px; background: var(--code-hdr); font-size: 11.5px; color: var(--muted);
+    padding: 6px 11px; background: var(--code-hdr); font-size: 11.5px; color: var(--muted);
     font-family: "SF Mono", Menlo, monospace;
   }
   .code-copy {
     border: 0; background: transparent; color: var(--text); font-size: 11.5px;
-    cursor: pointer; padding: 2px 6px; border-radius: 5px;
+    cursor: pointer; padding: 2px 7px; border-radius: 5px;
   }
-  .code-copy:hover { background: rgba(128, 128, 128, 0.2); }
+  .code-copy:hover { background: rgba(128, 128, 128, 0.18); }
   .code-wrap pre {
-    margin: 0; padding: 10px 12px; overflow-x: auto;
-    font-family: "SF Mono", Menlo, Monaco, monospace; font-size: 12.5px; line-height: 1.45;
+    margin: 0; padding: 11px 13px; overflow-x: auto;
+    font-family: "SF Mono", Menlo, Monaco, monospace; font-size: 12.5px; line-height: 1.48;
   }
-  .tok-kw { color: #d73a49; font-weight: 600; }
-  .tok-str { color: #0b7a3e; }
-  .tok-cmt { color: #7b8089; font-style: italic; }
+  .tok-kw { color: #c41a16; font-weight: 500; }
+  .tok-str { color: #1c7c40; }
+  .tok-cmt { color: #7a808a; font-style: italic; }
   @media (prefers-color-scheme: dark) {
     .tok-kw { color: #ff7b72; }
     .tok-str { color: #7ee787; }
     .tok-cmt { color: #8b949e; }
   }
 
-  .quick-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .pill-btn {
-    border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
-  }
-  .pill-btn:hover { border-color: var(--accent); color: var(--accent); }
+  /* Unified Rounded Composer */
+  .composer-wrap { padding: 8px 20px 16px; }
+  .composer-inner { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
   .chip {
-    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
-    border-radius: 7px; background: var(--accent-soft); color: var(--accent); font-size: 12px;
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px;
+    border-radius: 999px; background: var(--accent-soft); color: var(--accent);
+    font-size: 12px; align-self: flex-start;
   }
   .composer {
-    display: flex; gap: 8px; align-items: flex-end; background: var(--surface);
-    border: 1px solid var(--border); border-radius: 13px; padding: 8px 10px; box-shadow: var(--shadow);
+    display: flex; align-items: flex-end; gap: 6px; padding: 8px 10px;
+    background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 22px; box-shadow: var(--shadow);
   }
+  .composer:focus-within { border-color: var(--accent); }
   .composer textarea {
     flex: 1; border: 0; background: transparent; color: var(--text); outline: none;
-    resize: none; min-height: 44px; max-height: 140px; font-size: 13.5px; line-height: 1.45;
+    resize: none; min-height: 24px; max-height: 150px; padding: 4px 4px;
+    font-size: 14px; line-height: 1.45;
   }
+  .toggle-pill {
+    border: 1px solid var(--border); background: transparent; color: var(--muted);
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 500;
+    cursor: pointer; white-space: nowrap; height: 28px;
+  }
+  .toggle-pill:hover { color: var(--text); background: rgba(128, 128, 128, 0.10); }
+  .toggle-pill.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
 
-  /* OCR & Vision */
-  .ocr-split { display: grid; grid-template-columns: 42% 1fr; gap: 12px; flex: 1; min-height: 0; }
-  .ocr-col { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  /* Scan View */
+  .scan-pad { padding: 14px 18px 16px; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+  .ocr-split { display: grid; grid-template-columns: 42% 1fr; gap: 14px; flex: 1; min-height: 0; }
+  .ocr-col { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .bar-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .drop-zone {
-    flex: 1; min-height: 0; border: 1.5px dashed var(--border); border-radius: 13px;
+    flex: 1; min-height: 0; border: 1.5px dashed var(--border-strong); border-radius: 16px;
     background: var(--surface); display: flex; align-items: center; justify-content: center;
-    padding: 12px; overflow: hidden; text-align: center;
+    padding: 16px; overflow: hidden; text-align: center;
   }
   .drop-zone.drag { border-color: var(--accent); background: var(--accent-soft); }
-  .drop-zone img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 7px; }
+  .drop-zone img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; }
   .ocr-out-box {
     flex: 1; min-height: 0; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 13px; padding: 12px 14px; overflow-y: auto;
+    border-radius: 16px; padding: 14px 16px; overflow-y: auto;
   }
   .ocr-raw {
     width: 100%; height: 100%; border: 0; background: transparent; color: var(--text);
-    resize: none; outline: none; font-family: "SF Mono", Menlo, monospace; font-size: 12.5px; line-height: 1.5;
+    resize: none; outline: none; font-family: "SF Mono", Menlo, monospace; font-size: 13px; line-height: 1.55;
   }
+  .preset-pill {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .preset-pill:hover { border-color: var(--accent); color: var(--accent); }
 
-  /* Docs & Models */
-  .cards { max-width: 880px; width: 100%; margin: 0 auto; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-bottom: 20px; }
+  /* Settings View */
+  .settings-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 20px 32px; }
+  .cards { max-width: 760px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
   .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 13px;
-    padding: 14px 16px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 10px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    padding: 16px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
   }
   .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .card-title { font-size: 15px; font-weight: 600; }
+  .card-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
   .kv-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 8px 0; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding-top: 11px; border-top: 1px solid var(--border); flex-wrap: wrap;
   }
-  .kv-row:first-of-type { border-top: 0; }
-  .prog-bar { height: 7px; border-radius: 999px; background: rgba(128,128,128,0.18); overflow: hidden; }
+  .kv-row:first-of-type { border-top: 0; padding-top: 0; }
+  .switch-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+  .prog-bar { height: 6px; border-radius: 999px; background: rgba(128,128,128,0.18); overflow: hidden; }
   .prog-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.2s; }
   .search-preview {
     font-family: "SF Mono", Menlo, monospace; font-size: 12px;
-    background: var(--code-bg); border: 1px solid var(--border); border-radius: 9px;
-    padding: 10px; min-height: 100px; max-height: 180px; overflow-y: auto; white-space: pre-wrap;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; min-height: 76px; max-height: 170px; overflow-y: auto; white-space: pre-wrap;
   }
+  .grid-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
 
   /* Command Palette */
   .palette-backdrop {
-    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.36); backdrop-filter: blur(4px);
-    display: none; align-items: flex-start; justify-content: center; padding-top: 12vh; z-index: 50;
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.32); backdrop-filter: blur(5px);
+    display: none; align-items: flex-start; justify-content: center; padding-top: 13vh; z-index: 50;
   }
   .palette-backdrop.open { display: flex; }
   .palette {
-    width: 520px; max-width: 92vw; background: var(--surface-solid);
-    border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 20px 50px rgba(0,0,0,0.35);
+    width: 480px; max-width: 92vw; background: var(--surface-solid);
+    border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-lg);
     overflow: hidden;
   }
   .palette input {
     width: 100%; border: 0; border-bottom: 1px solid var(--border); background: transparent;
-    color: var(--text); padding: 13px 16px; font-size: 14.5px; outline: none;
+    color: var(--text); padding: 14px 16px; font-size: 14.5px; outline: none;
   }
   .palette-list { max-height: 300px; overflow-y: auto; padding: 6px; }
   .pal-item {
-    display: flex; align-items: center; justify-content: space-between; padding: 8px 10px;
-    border-radius: 8px; cursor: pointer; font-size: 13px;
+    display: flex; align-items: center; justify-content: space-between; padding: 8px 11px;
+    border-radius: 9px; cursor: pointer; font-size: 13px;
   }
   .pal-item.sel, .pal-item:hover { background: var(--accent-soft); color: var(--accent); }
   .kbd { font-size: 11px; color: var(--muted); font-family: "SF Mono", Menlo, monospace; }
 
   .toast {
-    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
     background: rgba(28, 28, 30, 0.92); color: #fff; padding: 8px 16px;
     border-radius: 999px; font-size: 12.5px; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 60;
   }
@@ -303,282 +363,257 @@
 </head>
 <body>
 <div class="shell">
-  <!-- LEFT SIDEBAR -->
+  <!-- SIDEBAR -->
   <aside class="sidebar" id="sidebar">
     <button class="btn-new" onclick="newChat()">+ New Chat</button>
     <div class="nav-group">
-      <button class="nav-item active" data-tab="ask" onclick="switchTab('ask')">Ask &amp; Code</button>
-      <button class="nav-item" data-tab="ocr" onclick="switchTab('ocr')">OCR &amp; Vision</button>
-      <button class="nav-item" data-tab="docs" onclick="switchTab('docs')">Docs &amp; Models</button>
+      <button class="nav-item active" data-tab="chat" onclick="switchTab('chat')">Chat</button>
+      <button class="nav-item" data-tab="scan" onclick="switchTab('scan')">Scan</button>
+      <button class="nav-item" data-tab="settings" onclick="switchTab('settings')">Settings</button>
     </div>
-    <input class="side-search" id="threadFilter" placeholder="Filter chats…" oninput="renderThreads()">
+    <input class="side-search" id="threadFilter" placeholder="Search" oninput="renderThreads()">
     <div class="thread-list" id="threadList"></div>
 
-    <div class="side-footer">
-      <div class="gpu-card">
-        <div class="gpu-row">
-          <span class="dot" id="sideDot"></span>
-          <span id="sideGpuState">Checking GPU…</span>
-        </div>
-        <div class="muted" id="sideModelLabel">No server active</div>
-        <div style="display:flex;gap:6px">
-          <button class="btn primary" style="flex:1;padding:4px 8px;font-size:11.5px" id="sideStartBtn" onclick="quickStartOrStop()">Start GPU</button>
-          <button class="btn" style="padding:4px 8px;font-size:11.5px" onclick="switchTab('docs')">Setup</button>
-        </div>
-      </div>
+    <div class="side-status" onclick="switchTab('settings')" title="Open Engine Settings">
+      <span class="dot" id="sideDot"></span>
+      <span class="side-status-text" id="sideStatusText">Checking…</span>
     </div>
   </aside>
 
-  <!-- MAIN WORKSPACE -->
+  <!-- WORKSPACE -->
   <div class="workspace">
     <header class="topbar">
-      <button class="btn" onclick="toggleSidebar()" title="Toggle Sidebar">☰</button>
-      <select class="sel" id="langSelect" title="Language Preset">
-        <option>General</option>
-        <option>Python</option>
-        <option>C++</option>
-        <option>Rust</option>
-        <option>Swift</option>
-        <option>macOS / Shell</option>
-      </select>
-      <select class="sel" id="engineSelect" title="Local GPU vs 3rd-Party Cloud API">
-        <option value="">Local (NullMoth / Ollama)</option>
-      </select>
-      <select class="sel" id="backendSelect" title="Local Inference Backend">
-        <option value="auto">Auto (:8080 / Ollama)</option>
-        <option value="llama-server">NullMoth llama-server (:8080)</option>
-        <option value="ollama">Ollama (:11434)</option>
+      <button class="btn icon" onclick="toggleSidebar()" title="Toggle Sidebar">☰</button>
+      <span class="spacer"></span>
+      <select class="sel engine-sel" id="engineSelect" title="Choose model">
+        <option value="">On-Device</option>
       </select>
       <span class="spacer"></span>
-      <button class="btn" onclick="togglePalette()" title="Command Palette (Cmd+K)">⌘K Actions</button>
-      <button class="btn" onclick="freeVram()" title="Stop server / release VRAM">Free VRAM</button>
+      <button class="btn ghost" onclick="togglePalette()" title="Commands (⌘K)">⌘K</button>
     </header>
 
     <div class="setup-banner" id="setupBanner">
-      <span id="setupBannerText" style="flex:1">No AI server running.</span>
-      <button class="btn primary" id="setupBannerBtn" onclick="handleSetupAction()">Setup</button>
+      <span id="setupBannerText" style="flex:1">No on-device model is active yet.</span>
+      <button class="btn primary pill" id="setupBannerBtn" onclick="handleSetupAction()">Set Up</button>
     </div>
 
-    <!-- TAB 1: ASK & CODE -->
-    <section class="view active" id="view-ask">
-      <div class="toolbar">
-        <label class="switch-lbl">
-          <input type="checkbox" id="useDocsCheck" checked>
-          <span>Local Docs</span>
-          <span class="muted" id="docsBadge">(0 files)</span>
-        </label>
-        <label class="switch-lbl">
-          <input type="checkbox" id="thinkCheck">
-          <span>Deep Think</span>
-        </label>
-        <span class="spacer"></span>
-        <input type="file" id="askFileInput" accept="image/*" hidden>
-        <button class="btn" onclick="document.getElementById('askFileInput').click()">Attach Image</button>
-        <button class="btn" onclick="copyLastAnswer()">Copy Answer</button>
-        <button class="btn" onclick="copyLastCode()">Copy Last Code</button>
-        <button class="btn" id="retryCloudBtn" onclick="retryLastWithCloud()">☁ Retry with Cloud</button>
-        <button class="btn" onclick="exportCurrentChat()">Export .md</button>
+    <!-- TAB 1: CHAT -->
+    <section class="view active" id="view-chat">
+      <div class="chat-scroll" id="chatScroll">
+        <div class="chat-inner" id="transcript"></div>
       </div>
 
-      <div class="transcript" id="transcript"></div>
-
-      <div class="quick-pills">
-        <span class="muted">Quick:</span>
-        <button class="pill-btn" onclick="prefillAction('Explain clearly with an example:\n')">Explain</button>
-        <button class="pill-btn" onclick="prefillAction('Find and fix the bug in this code:\n')">Fix Bug</button>
-        <button class="pill-btn" onclick="prefillAction('Optimize this code for performance and clarity:\n')">Optimize</button>
-        <button class="pill-btn" onclick="prefillAction('Summarize into concise bullet points:\n')">Summarize</button>
-        <button class="pill-btn" onclick="prefillAction('Rewrite more cleanly and idiomatically:\n')">Rewrite</button>
-        <button class="pill-btn" onclick="prefillAction('Translate between English and Vietnamese:\n')">Translate EN/VI</button>
-        <span class="chip" id="askImgChip" style="display:none">
-          <span id="askImgName">image.png</span>
-          <span style="cursor:pointer;font-weight:700" onclick="clearAskImage()">×</span>
-        </span>
-      </div>
-
-      <div class="composer">
-        <textarea id="askInput" placeholder="Ask about Python, C++, Rust, Swift, macOS, or your indexed docs… (Enter to send, Shift+Enter newline)"></textarea>
-        <button class="btn" id="askMicBtn" onclick="toggleVoiceMic()" title="On-device Apple Speech Recognition">🎤</button>
-        <button class="btn danger" id="askStopBtn" style="display:none" onclick="stopStream()">Stop</button>
-        <button class="btn primary" id="askSendBtn" onclick="sendAsk()">Send</button>
-      </div>
-    </section>
-
-    <!-- TAB 2: OCR & VISION -->
-    <section class="view" id="view-ocr">
-      <div class="ocr-split">
-        <div class="ocr-col">
-          <div class="toolbar">
-            <button class="btn primary" onclick="snapMacScreen()">Snap Screen</button>
-            <button class="btn" onclick="pasteMacClipboard()">Paste</button>
-            <input type="file" id="ocrFileInput" accept="image/*,.pdf" hidden>
-            <button class="btn" onclick="document.getElementById('ocrFileInput').click()">Open Image / PDF</button>
-            <button class="btn" onclick="clearOcr()">Clear</button>
-          </div>
-          <div class="toolbar" id="pdfNavBar" style="display:none">
-            <button class="btn" onclick="stepPdfPage(-1)">◀ Prev</button>
-            <span class="muted" id="pdfPageLabel">Page 1 / 1</span>
-            <button class="btn" onclick="stepPdfPage(1)">Next ▶</button>
-          </div>
-          <div class="drop-zone" id="ocrDropZone">
-            <div class="muted" id="ocrPlaceholder">
-              Click <b>Snap Screen</b> (macOS crosshair), <b>Paste</b> (Cmd+V), <b>Open Image / PDF</b>, or drag &amp; drop here.
-            </div>
-            <img id="ocrPreviewImg" style="display:none" alt="OCR preview">
-          </div>
-        </div>
-
-        <div class="ocr-col">
-          <div class="quick-pills">
-            <button class="btn" onclick="runOcrPreset('Extract Text')">Extract Text</button>
-            <button class="btn" onclick="runOcrPreset('Extract Code')">Extract Code</button>
-            <button class="btn" onclick="runOcrPreset('Markdown / Table')">Markdown / Table</button>
-            <button class="btn" onclick="runOcrPreset('Math / LaTeX')">Math / LaTeX</button>
-            <button class="btn" onclick="runOcrPreset('Explain / Fix Error')">Explain / Fix</button>
-            <button class="btn" onclick="runOcrPreset('Translate EN/VI')">Translate EN/VI</button>
-            <button class="btn" onclick="runOcrPreset('Summarize')">Summarize</button>
-          </div>
-          <div class="toolbar">
-            <input class="sel" type="text" id="ocrCustomPrompt" style="flex:1" placeholder="Ask anything about this image or PDF page…">
-            <button class="btn primary" id="ocrRunBtn" onclick="runOcrCustom()">Run</button>
-            <button class="btn danger" id="ocrStopBtn" style="display:none" onclick="stopStream()">Stop</button>
-          </div>
-          <div class="ocr-out-box" id="ocrFormattedBox" style="display:none"><div class="md-body" id="ocrFormattedBody"></div></div>
-          <div class="ocr-out-box" id="ocrRawBox">
-            <textarea class="ocr-raw" id="ocrOutput" readonly placeholder="Extracted OCR text or code will stream here…"></textarea>
-          </div>
-          <div class="toolbar">
-            <button class="btn" onclick="copyOcrOutput()">Copy Output</button>
-            <button class="btn" onclick="sendOcrToAsk()">Send to Ask Tab</button>
-            <button class="btn" id="ocrModeBtn" onclick="toggleOcrView()">Preview Markdown</button>
-            <span class="spacer"></span>
-            <span class="muted" id="ocrStatsLabel"></span>
+      <div class="composer-wrap">
+        <div class="composer-inner">
+          <span class="chip" id="askImgChip" style="display:none">
+            <span id="askImgName">image.png</span>
+            <span style="cursor:pointer;font-weight:700" onclick="clearAskImage()">×</span>
+          </span>
+          <div class="composer">
+            <input type="file" id="askFileInput" accept="image/*" hidden>
+            <button class="btn icon" onclick="document.getElementById('askFileInput').click()" title="Attach image">📎</button>
+            <button class="btn icon" id="askMicBtn" onclick="toggleVoiceMic()" title="Voice input">🎤</button>
+            <textarea id="askInput" rows="1" placeholder="Message…"></textarea>
+            <button class="toggle-pill" id="filesPill" style="display:none" onclick="toggleUseDocs()" title="Include relevant excerpts from My Files">My Files</button>
+            <button class="toggle-pill" id="thinkPill" onclick="toggleThink()" title="Show step-by-step reasoning">Reason</button>
+            <button class="btn icon danger" id="askStopBtn" style="display:none" onclick="stopStream()" title="Stop">■</button>
+            <button class="btn icon send" id="askSendBtn" onclick="sendAsk()" title="Send">↑</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: DOCS & MODELS -->
-    <section class="view" id="view-docs">
-      <div class="cards">
-        <div class="card">
-          <div class="card-hdr">
-            <div>
-              <div class="card-title">NullMoth RTX 4060 Engine &amp; Models</div>
-              <div class="muted" id="gpuSummaryLine">Checking Metal 3 / NullMoth / Ollama…</div>
+    <!-- TAB 2: SCAN -->
+    <section class="view" id="view-scan">
+      <div class="scan-pad">
+        <div class="ocr-split">
+          <div class="ocr-col">
+            <div class="bar-row">
+              <button class="btn primary pill" onclick="snapMacScreen()">Capture Screen</button>
+              <button class="btn pill" onclick="pasteMacClipboard()">Paste</button>
+              <input type="file" id="ocrFileInput" accept="image/*,.pdf" hidden>
+              <button class="btn pill" onclick="document.getElementById('ocrFileInput').click()">Open File</button>
+              <button class="btn ghost" onclick="clearOcr()">Clear</button>
             </div>
-            <button class="btn" onclick="refreshStatus()">Refresh</button>
-          </div>
-
-          <div id="catalogRows"></div>
-
-          <div class="kv-row" id="dlProgressRow" style="display:none;flex-direction:column;align-items:stretch;gap:6px">
-            <div style="display:flex;justify-content:space-between;font-size:12px">
-              <span id="dlStatusText">Downloading…</span>
-              <button class="btn" style="padding:2px 8px;font-size:11px" onclick="cancelDownload()">Cancel</button>
+            <div class="bar-row" id="pdfNavBar" style="display:none">
+              <button class="btn pill" onclick="stepPdfPage(-1)">◀ Prev</button>
+              <span class="muted" id="pdfPageLabel">Page 1 / 1</span>
+              <button class="btn pill" onclick="stepPdfPage(1)">Next ▶</button>
             </div>
-            <div class="prog-bar"><div class="prog-fill" id="dlProgFill"></div></div>
-          </div>
-
-          <div class="kv-row">
-            <div>
-              <div><b>Active GGUF Server (NullMoth :8080)</b></div>
-              <div class="muted">Select a downloaded GGUF and start your RTX 4060 server.</div>
-            </div>
-            <div class="toolbar">
-              <select class="sel" id="ggufSelect" style="max-width:250px"></select>
-              <label class="switch-lbl"><input type="checkbox" id="cpuOnlyCheck"><span>CPU Only</span></label>
-              <button class="btn primary" onclick="startLlamaServer()">Start RTX 4060</button>
-              <button class="btn" onclick="stopLlamaServer()">Stop &amp; Free VRAM</button>
+            <div class="drop-zone" id="ocrDropZone">
+              <div class="muted" id="ocrPlaceholder">
+                Capture your screen, paste an image, or drop a photo or PDF here.
+              </div>
+              <img id="ocrPreviewImg" style="display:none" alt="Preview">
             </div>
           </div>
 
-          <div class="kv-row">
-            <div>
-              <div><b>Ollama Fallback (:11434)</b></div>
-              <div class="muted" id="ollamaStatusLine">Checking…</div>
+          <div class="ocr-col">
+            <div class="bar-row">
+              <button class="preset-pill" onclick="runOcrPreset('Extract Text')">Extract Text</button>
+              <button class="preset-pill" onclick="runOcrPreset('Code')">Code</button>
+              <button class="preset-pill" onclick="runOcrPreset('Table')">Table</button>
+              <button class="preset-pill" onclick="runOcrPreset('Math')">Math</button>
+              <button class="preset-pill" onclick="runOcrPreset('Explain')">Explain</button>
+              <button class="preset-pill" onclick="runOcrPreset('Translate')">Translate</button>
+              <button class="preset-pill" onclick="runOcrPreset('Summarize')">Summarize</button>
             </div>
-            <select class="sel" id="ollamaModelSelect"></select>
+            <div class="bar-row">
+              <input class="sel" type="text" id="ocrCustomPrompt" style="flex:1" placeholder="Ask anything about this image or PDF…">
+              <button class="btn primary pill" id="ocrRunBtn" onclick="runOcrCustom()">Run</button>
+              <button class="btn danger pill" id="ocrStopBtn" style="display:none" onclick="stopStream()">Stop</button>
+            </div>
+            <div class="ocr-out-box" id="ocrFormattedBox" style="display:none"><div class="md-body" id="ocrFormattedBody"></div></div>
+            <div class="ocr-out-box" id="ocrRawBox">
+              <textarea class="ocr-raw" id="ocrOutput" readonly placeholder="Extracted content will appear here…"></textarea>
+            </div>
+            <div class="bar-row">
+              <button class="btn pill" onclick="copyOcrOutput()">Copy</button>
+              <button class="btn pill" onclick="sendOcrToAsk()">Continue in Chat</button>
+              <button class="btn ghost" id="ocrModeBtn" onclick="toggleOcrView()">Preview</button>
+              <span class="spacer"></span>
+              <span class="muted" id="ocrStatsLabel"></span>
+            </div>
           </div>
         </div>
+      </div>
+    </section>
 
-        <div class="card">
-          <div class="card-hdr">
-            <div>
-              <div class="card-title">3rd-Party Cloud APIs (Heavy Tasks)</div>
-              <div class="muted">Optional OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, Groq, or Custom OpenAI-compatible endpoints. Keys stay local (chmod 0600).</div>
+    <!-- TAB 3: SETTINGS -->
+    <section class="view" id="view-settings">
+      <div class="settings-scroll">
+        <div class="cards">
+          <!-- On-Device Engine -->
+          <div class="card">
+            <div class="card-hdr">
+              <div>
+                <div class="card-title">On-Device Engine</div>
+                <div class="muted" id="gpuSummaryLine">Checking hardware…</div>
+              </div>
+              <button class="btn pill" onclick="refreshStatus()">Refresh</button>
             </div>
-          </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px">
-            <select class="sel" id="cloudPresetSel" onchange="onCloudPresetChange()">
-              <option value="openai">OpenAI</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="anthropic">Anthropic Claude</option>
-              <option value="openrouter">OpenRouter</option>
-              <option value="deepseek">DeepSeek</option>
-              <option value="groq">Groq</option>
-              <option value="custom">Custom OpenAI-Compatible</option>
-            </select>
-            <input class="sel" id="cloudNameInp" placeholder="Profile Name">
-            <input class="sel" id="cloudUrlInp" placeholder="Base URL">
-            <input class="sel" id="cloudModelInp" placeholder="Model ID">
-            <input class="sel" id="cloudKeyInp" type="password" placeholder="API Key (stored locally)">
-            <button class="btn primary" onclick="saveCloudProvider()">Save &amp; Set Default</button>
-          </div>
-          <div id="cloudProviderList"></div>
-        </div>
 
-        <div class="card">
-          <div class="card-hdr">
-            <div>
-              <div class="card-title">macOS Tahoe Integration &amp; Power Automation</div>
-              <div class="muted">Apple Intelligence–style global shortcuts, right-click NSServices, URL schemes, and automatic GPU VRAM sleep.</div>
+            <div id="catalogRows"></div>
+
+            <div class="kv-row" id="dlProgressRow" style="display:none;flex-direction:column;align-items:stretch;gap:6px">
+              <div style="display:flex;justify-content:space-between;font-size:12px">
+                <span id="dlStatusText">Downloading…</span>
+                <button class="btn ghost" style="padding:2px 8px;font-size:11.5px" onclick="cancelDownload()">Cancel</button>
+              </div>
+              <div class="prog-bar"><div class="prog-fill" id="dlProgFill"></div></div>
             </div>
-          </div>
-          <div class="kv-row">
-            <div>
-              <div><b>Launch silently in Menu Bar at Login</b></div>
-              <div class="muted">Installs ~/Library/LaunchAgents/dev.quocanh.localai.plist (--background)</div>
+
+            <div class="kv-row">
+              <div>
+                <div><b>Local Runtime</b></div>
+                <div class="muted">Choose how on-device models run and manage GPU memory.</div>
+              </div>
+              <div class="bar-row">
+                <select class="sel" id="backendSelect">
+                  <option value="auto">Automatic</option>
+                  <option value="llama-server">llama-server (:8080)</option>
+                  <option value="ollama">Ollama (:11434)</option>
+                </select>
+                <select class="sel" id="ggufSelect" style="max-width:220px"></select>
+                <label class="switch-lbl"><input type="checkbox" id="cpuOnlyCheck"><span>CPU Only</span></label>
+              </div>
             </div>
-            <label class="switch-lbl"><input type="checkbox" id="launchLoginChk" onchange="toggleLaunchLogin()"><span>Enabled</span></label>
-          </div>
-          <div class="kv-row">
-            <div>
-              <div><b>Auto-Wake &amp; Idle Auto-Sleep (NullMoth RTX 4060)</b></div>
-              <div class="muted">Automatically starts llama-server on demand and frees VRAM after idle minutes (0 = never).</div>
+
+            <div class="kv-row">
+              <div>
+                <div><b>Ollama Model</b></div>
+                <div class="muted" id="ollamaStatusLine">Checking…</div>
+              </div>
+              <div class="bar-row">
+                <select class="sel" id="ollamaModelSelect"></select>
+                <button class="btn primary pill" onclick="startLlamaServer()">Start</button>
+                <button class="btn pill" onclick="freeVram()">Release Memory</button>
+              </div>
             </div>
-            <div class="toolbar">
-              <label class="switch-lbl"><input type="checkbox" id="autoWakeChk" checked><span>Auto-Wake</span></label>
-              <span class="muted">AC:</span><input class="sel" id="sleepAcInp" type="number" min="0" max="60" value="3" style="width:62px">
-              <span class="muted">Batt:</span><input class="sel" id="sleepBattInp" type="number" min="0" max="60" value="1" style="width:62px">
-              <button class="btn" onclick="savePowerSettings()">Save</button>
-            </div>
-          </div>
-          <div class="kv-row">
-            <div>
-              <div><b>Global Hotkeys &amp; System Hooks (No Accessibility Prompt)</b></div>
-              <div class="muted">
-                <code>⌘⌥Space</code> Floating Spotlight HUD · <code>⌘⇧⌥O</code> Headless Screen OCR · <code>⌘⇧⌥W</code> Writing Tools · <code>⌘⇧⌥E</code> Visual Intelligence<br>
-                Right-click text in any app → <b>Services → Local AI</b> (in-place Proofread/Rewrite/Concise/Translate) · Apple Shortcuts: <code>localai://ask?q=...</code>, <code>localai://ocr</code>
+
+            <div class="kv-row">
+              <div>
+                <div><b>Automatic Wake &amp; Idle Sleep</b></div>
+                <div class="muted">Start on demand and free GPU memory when idle (minutes, 0 = never).</div>
+              </div>
+              <div class="bar-row">
+                <label class="switch-lbl"><input type="checkbox" id="autoWakeChk" checked><span>Auto-Wake</span></label>
+                <span class="muted">Power:</span><input class="sel" id="sleepAcInp" type="number" min="0" max="60" value="3" style="width:58px">
+                <span class="muted">Battery:</span><input class="sel" id="sleepBattInp" type="number" min="0" max="60" value="1" style="width:58px">
+                <button class="btn pill" onclick="savePowerSettings()">Save</button>
               </div>
             </div>
           </div>
-        </div>
 
-        <div class="card">
-          <div class="card-hdr">
-            <div>
-              <div class="card-title">Local Knowledge Base (SQLite FTS5)</div>
-              <div class="muted" id="docsStatsLine">0 folders · 0 files · 0 chunks</div>
+          <!-- Cloud Providers -->
+          <div class="card">
+            <div class="card-hdr">
+              <div>
+                <div class="card-title">Cloud Providers</div>
+                <div class="muted">Optional API keys for heavier tasks. Stored locally on your Mac (0600).</div>
+              </div>
             </div>
-            <div class="toolbar">
-              <button class="btn primary" onclick="pickDocsFolder()">Add Folder…</button>
-              <button class="btn" onclick="reindexAll()">Re-index All</button>
+            <div class="grid-form">
+              <select class="sel" id="cloudPresetSel" onchange="onCloudPresetChange()">
+                <option value="openai">OpenAI</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="groq">Groq</option>
+                <option value="custom">Custom OpenAI-Compatible</option>
+              </select>
+              <input class="sel" id="cloudNameInp" placeholder="Name">
+              <input class="sel" id="cloudUrlInp" placeholder="Base URL">
+              <input class="sel" id="cloudModelInp" placeholder="Model">
+              <input class="sel" id="cloudKeyInp" type="password" placeholder="API Key">
+              <button class="btn primary pill" onclick="saveCloudProvider()">Add Provider</button>
+            </div>
+            <div id="cloudProviderList"></div>
+          </div>
+
+          <!-- My Files -->
+          <div class="card">
+            <div class="card-hdr">
+              <div>
+                <div class="card-title">My Files</div>
+                <div class="muted" id="docsStatsLine">0 folders · 0 files</div>
+              </div>
+              <div class="bar-row">
+                <button class="btn primary pill" onclick="pickDocsFolder()">Add Folder…</button>
+                <button class="btn pill" onclick="reindexAll()">Refresh Index</button>
+              </div>
+            </div>
+            <div id="folderList"></div>
+            <input class="sel" type="search" id="docsSearchInput" placeholder="Search indexed files…">
+            <div class="search-preview" id="docsSearchOut">Add a folder to search notes, PDFs, and documents offline.</div>
+          </div>
+
+          <!-- System Integration -->
+          <div class="card">
+            <div class="card-hdr">
+              <div>
+                <div class="card-title">System Integration</div>
+                <div class="muted">Menu bar launch, shortcuts, right-click Services, and Shortcuts URLs.</div>
+              </div>
+            </div>
+            <div class="kv-row">
+              <div>
+                <div><b>Launch in Menu Bar at Login</b></div>
+                <div class="muted">Keep Local AI ready silently in the background when you sign in.</div>
+              </div>
+              <label class="switch-lbl"><input type="checkbox" id="launchLoginChk" onchange="toggleLaunchLogin()"><span>Enabled</span></label>
+            </div>
+            <div class="kv-row">
+              <div>
+                <div><b>Shortcuts &amp; Services</b></div>
+                <div class="muted">
+                  <code>⌘⌥Space</code> Quick Ask · <code>⌘⇧⌥O</code> Scan Screen · <code>⌘⇧⌥W</code> Writing Tools · <code>⌘⇧⌥E</code> Ask About Screen<br>
+                  Right-click selected text or files → <b>Services → Local AI</b> · Apple Shortcuts: <code>localai://ask?q=…</code>
+                </div>
+              </div>
             </div>
           </div>
-          <div id="folderList"></div>
-          <input class="sel" type="search" id="docsSearchInput" placeholder="Test instant local search (e.g. tokio::select!, std::variant, Metal)…">
-          <div class="search-preview" id="docsSearchOut">Type above to test instant local retrieval (0 GPU usage).</div>
         </div>
       </div>
     </section>
@@ -588,7 +623,7 @@
 <!-- COMMAND PALETTE -->
 <div class="palette-backdrop" id="paletteBackdrop" onclick="if(event.target===this)togglePalette()">
   <div class="palette">
-    <input id="paletteInput" placeholder="Type a command…" oninput="renderPalette()">
+    <input id="paletteInput" placeholder="Search commands…" oninput="renderPalette()">
     <div class="palette-list" id="paletteList"></div>
   </div>
 </div>
@@ -598,11 +633,11 @@
 <script>
 const OCR_PRESETS = {
   "Extract Text": "Transcribe all visible text from this image accurately, preserving layout and paragraph breaks. Output only the extracted text.",
-  "Extract Code": "Extract all source code or terminal text from this image accurately. Preserve indentation and wrap it in an appropriate fenced code block.",
-  "Markdown / Table": "Convert the content of this image into clean GitHub-flavored Markdown. Reconstruct any tables using Markdown table syntax.",
-  "Math / LaTeX": "Transcribe all text and mathematical formulas from this image accurately. Format equations in standard LaTeX ($...$ or $$...$$).",
-  "Explain / Fix Error": "Read the code, terminal output, or error shown in this image. Briefly state what the error means and provide the exact fix.",
-  "Translate EN/VI": "Extract all text from this image and translate it cleanly (English to Vietnamese or Vietnamese to English, preserving technical terms).",
+  "Code": "Extract all source code or terminal text from this image accurately. Preserve indentation and wrap it in a fenced code block.",
+  "Table": "Convert the content of this image into clean GitHub-flavored Markdown. Reconstruct any tables accurately.",
+  "Math": "Transcribe all text and mathematical formulas from this image accurately using LaTeX ($...$ or $$...$$).",
+  "Explain": "Explain clearly what is shown in this image and highlight any issues or next steps.",
+  "Translate": "Extract the text from this image and translate it cleanly and naturally into English (or the requested language).",
   "Summarize": "Read this image and summarize the key points clearly in bullet points."
 };
 
@@ -613,6 +648,9 @@ let lastPromptText = "";
 let lastAnswerText = "";
 let defaultCloudId = "";
 let providerPresets = {};
+let useDocsEnabled = false;
+let hasIndexedFiles = false;
+let thinkEnabled = false;
 let voiceRecording = false;
 let askImageDataUrl = "";
 let ocrImageDataUrl = "";
@@ -629,16 +667,34 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.remove("show"), 2600);
+  el._t = setTimeout(() => el.classList.remove("show"), 2500);
+}
+
+function normalizeTab(name) {
+  if (name === "ask") return "chat";
+  if (name === "ocr") return "scan";
+  if (name === "docs") return "settings";
+  return name;
 }
 
 function switchTab(name) {
-  document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
+  const tab = normalizeTab(name);
+  document.querySelectorAll(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
 }
 
 function toggleSidebar() {
   document.getElementById("sidebar").classList.toggle("collapsed");
+}
+
+function toggleUseDocs() {
+  useDocsEnabled = !useDocsEnabled;
+  document.getElementById("filesPill").classList.toggle("on", useDocsEnabled);
+}
+
+function toggleThink() {
+  thinkEnabled = !thinkEnabled;
+  document.getElementById("thinkPill").classList.toggle("on", thinkEnabled);
 }
 
 function escapeHtml(s) {
@@ -655,7 +711,7 @@ function highlightCode(code) {
 
 function renderMarkdown(src) {
   const segments = src.split(/(```[\s\S]*?```)/g);
-  return segments.map((seg, idx) => {
+  return segments.map(seg => {
     if (seg.startsWith("```") && seg.endsWith("```")) {
       const raw = seg.slice(3, -3);
       const nl = raw.indexOf("\n");
@@ -698,15 +754,14 @@ function inlineMd(s) {
 }
 
 function copyEncodedCode(b64) {
-  const code = decodeURIComponent(escape(atob(b64)));
-  copyText(code, "Code block copied");
+  copyText(decodeURIComponent(escape(atob(b64))), "Code copied");
 }
 
 function setStreaming(active) {
-  document.getElementById("askSendBtn").style.display = active ? "none" : "inline-block";
-  document.getElementById("askStopBtn").style.display = active ? "inline-block" : "none";
-  document.getElementById("ocrRunBtn").style.display = active ? "none" : "inline-block";
-  document.getElementById("ocrStopBtn").style.display = active ? "inline-block" : "none";
+  document.getElementById("askSendBtn").style.display = active ? "none" : "inline-flex";
+  document.getElementById("askStopBtn").style.display = active ? "inline-flex" : "none";
+  document.getElementById("ocrRunBtn").style.display = active ? "none" : "inline-flex";
+  document.getElementById("ocrStopBtn").style.display = active ? "inline-flex" : "none";
 }
 
 function stopStream() {
@@ -714,7 +769,7 @@ function stopStream() {
 }
 
 async function copyText(text, label) {
-  if (!text) { toast("Nothing to copy yet"); return; }
+  if (!text) { toast("Nothing to copy"); return; }
   try {
     await fetch("/api/clipboard/copy", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text})
@@ -794,31 +849,36 @@ async function streamSSE(payload, onEvent) {
   }
 }
 
-/* Conversations & Welcome */
+/* Welcome & Conversations */
 function renderWelcome() {
   document.getElementById("transcript").innerHTML = `
     <div class="welcome">
-      <h2>Local AI Workspace</h2>
-      <div class="muted">Offline Python, C++, Rust, Swift Q&amp;A, local docs RAG, and screen OCR on your RTX 4060.</div>
+      <h1>How can I help?</h1>
+      <p>Private on-device intelligence, with optional cloud models when you need them.</p>
       <div class="starter-grid">
-        <div class="starter" onclick="useStarter('Rust', 'Show a concise example of tokio::select! with timeout and cancellation.')">
-          <b>Rust / C++ / Python</b>
-          <span>Idiomatic code, lifetimes, templates &amp; debugging</span>
+        <div class="starter" onclick="useStarter('Help me rewrite this so it sounds clear and natural:\\n')">
+          <b>Write or polish</b>
+          <span>Draft emails, proofread, or adjust tone</span>
+        </div>
+        <div class="starter" onclick="useStarter('Summarize the key takeaways from the following:\\n')">
+          <b>Summarize</b>
+          <span>Condense notes, articles, or documents</span>
+        </div>
+        <div class="starter" onclick="useStarter('Explain this clearly step by step:\\n')">
+          <b>Explain or debug</b>
+          <span>Break down concepts, math, or code</span>
         </div>
         <div class="starter" onclick="window.quickScreenOcr()">
-          <b>Snap Screen OCR (⌘⇧S)</b>
-          <span>Capture code, errors, tables, or math straight from screen</span>
-        </div>
-        <div class="starter" onclick="switchTab('docs')">
-          <b>Search Local Docs</b>
-          <span>Index notes, PDFs, and repos with zero-GPU SQLite FTS5</span>
-        </div>
-        <div class="starter" onclick="togglePalette()">
-          <b>Command Palette (⌘K)</b>
-          <span>Switch languages, export Markdown, or manage VRAM fast</span>
+          <b>Scan screen</b>
+          <span>Extract text, tables, or formulas from any window</span>
         </div>
       </div>
     </div>`;
+}
+
+function scrollChatBottom() {
+  const sc = document.getElementById("chatScroll");
+  sc.scrollTop = sc.scrollHeight;
 }
 
 async function loadConversations() {
@@ -838,10 +898,10 @@ function renderThreads() {
     row.onclick = () => openConversation(c.id);
     row.innerHTML = `<span class="thread-title">${escapeHtml(c.title)}</span>`;
     const exp = document.createElement("button");
-    exp.className = "thread-act"; exp.textContent = "↓"; exp.title = "Export Markdown";
+    exp.className = "thread-act"; exp.textContent = "↓"; exp.title = "Export";
     exp.onclick = e => { e.stopPropagation(); window.open(`/api/conversations/${c.id}/export`); };
     const del = document.createElement("button");
-    del.className = "thread-act"; del.textContent = "×"; del.title = "Delete chat";
+    del.className = "thread-act"; del.textContent = "×"; del.title = "Delete";
     del.onclick = async e => {
       e.stopPropagation();
       await fetch(`/api/conversations/${c.id}`, {method: "DELETE"});
@@ -854,33 +914,46 @@ function renderThreads() {
   }
 }
 
+function makeAsstFoot(content, stats) {
+  const b64 = btoa(unescape(encodeURIComponent(content || "")));
+  const cloudBtn = defaultCloudId
+    ? `<button class="btn ghost" style="font-size:11.5px" onclick="retryLastWithCloud()">Retry in Cloud</button>`
+    : "";
+  const st = stats && stats.elapsed_s ? `${stats.elapsed_s}s · ${escapeHtml(stats.backend || "")}` : "";
+  return `<div class="msg-foot">
+    <button class="btn ghost" style="font-size:11.5px" onclick="copyEncodedCode('${b64}')">Copy</button>
+    ${cloudBtn}
+    <span class="msg-stats">${st}</span>
+  </div>`;
+}
+
 async function openConversation(cid) {
   const conv = await fetch(`/api/conversations/${cid}`).then(x => x.json());
   if (!conv || !conv.id) return;
   currentConvId = conv.id;
-  document.getElementById("langSelect").value = conv.lang || "General";
   chatHistory = [];
   const t = document.getElementById("transcript");
   t.innerHTML = "";
   for (const m of conv.messages || []) {
     chatHistory.push({role: m.role, content: m.content});
     const div = document.createElement("div");
-    div.className = "msg";
     if (m.role === "user") {
-      div.innerHTML = `<div class="msg-hdr user">You</div><div class="md-body"><p>${escapeHtml(m.content)}</p></div>`;
+      lastPromptText = m.content;
+      div.className = "msg user";
+      div.innerHTML = `<div class="msg-bubble">${escapeHtml(m.content)}</div>`;
     } else {
       lastAnswerText = m.content;
+      div.className = "msg asst";
       const src = (m.sources && m.sources.length)
-        ? `<div class="msg-sources">Sources: ${m.sources.map(s => `${escapeHtml(s.file_path.split("/").pop())}:${s.start_line}-${s.end_line}`).join(", ")}</div>`
+        ? `<div class="msg-sources">From your files: ${m.sources.map(s => `${escapeHtml(s.file_path.split("/").pop())}:${s.start_line}-${s.end_line}`).join(", ")}</div>`
         : "";
       const thk = m.thinking ? `<details class="msg-think"><summary>Reasoning</summary><pre>${escapeHtml(m.thinking)}</pre></details>` : "";
-      const st = m.stats && m.stats.tps ? `<div class="msg-stats">${m.stats.tps} tok/s · ${m.stats.tokens} tokens · ${m.stats.elapsed_s}s · ${escapeHtml(m.stats.backend || "")}</div>` : "";
-      div.innerHTML = `<div class="msg-hdr asst">Local AI</div>${src}${thk}<div class="md-body">${renderMarkdown(m.content)}</div>${st}`;
+      div.innerHTML = `<div class="msg-asst-inner">${src}${thk}<div class="md-body">${renderMarkdown(m.content)}</div>${makeAsstFoot(m.content, m.stats)}</div>`;
     }
     t.appendChild(div);
   }
-  t.scrollTop = t.scrollHeight;
-  switchTab("ask");
+  scrollChatBottom();
+  switchTab("chat");
   renderThreads();
 }
 
@@ -889,28 +962,23 @@ function newChat() {
   currentConvId = "";
   chatHistory = [];
   lastAnswerText = "";
+  lastPromptText = "";
   clearAskImage();
   renderWelcome();
   renderThreads();
-  switchTab("ask");
+  switchTab("chat");
   document.getElementById("askInput").focus();
 }
 
 function exportCurrentChat() {
-  if (!currentConvId) { toast("Send a message first to export"); return; }
+  if (!currentConvId) { toast("Start a conversation first"); return; }
   window.open(`/api/conversations/${currentConvId}/export`);
 }
 
-function useStarter(lang, prompt) {
-  document.getElementById("langSelect").value = lang;
+function useStarter(prompt) {
   const inp = document.getElementById("askInput");
   inp.value = prompt;
-  inp.focus();
-}
-
-function prefillAction(prefix) {
-  const inp = document.getElementById("askInput");
-  inp.value = prefix + inp.value;
+  autoResizeInput();
   inp.focus();
 }
 
@@ -919,11 +987,10 @@ function clearAskImage() {
   document.getElementById("askImgChip").style.display = "none";
 }
 
-function copyLastAnswer() { copyText(lastAnswerText, "Answer copied"); }
-function copyLastCode() {
-  const m = [...lastAnswerText.matchAll(/```(?:[a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g)];
-  if (!m.length) { toast("No fenced code block found"); return; }
-  copyText(m[m.length - 1][1].trim(), "Last code block copied");
+function autoResizeInput() {
+  const inp = document.getElementById("askInput");
+  inp.style.height = "auto";
+  inp.style.height = Math.min(150, inp.scrollHeight) + "px";
 }
 
 async function sendAsk(overridePrompt = null, forceProviderId = null) {
@@ -936,37 +1003,38 @@ async function sendAsk(overridePrompt = null, forceProviderId = null) {
   if (t.querySelector(".welcome")) t.innerHTML = "";
   const userText = prompt || "Describe and explain this image.";
   lastPromptText = userText;
-  if (overridePrompt === null) inp.value = "";
+  if (overridePrompt === null) {
+    inp.value = "";
+    autoResizeInput();
+  }
   const imgUrl = askImageDataUrl;
   clearAskImage();
 
   const chosenProvider = forceProviderId !== null ? forceProviderId : document.getElementById("engineSelect").value;
   const uDiv = document.createElement("div");
-  uDiv.className = "msg";
-  uDiv.innerHTML = `<div class="msg-hdr user">You</div><div class="md-body"><p>${escapeHtml(userText)}</p></div>${imgUrl ? '<div class="muted">[Image attached]</div>' : ""}`;
+  uDiv.className = "msg user";
+  uDiv.innerHTML = `<div class="msg-bubble">${escapeHtml(userText)}</div>${imgUrl ? '<div class="msg-attach-note">Image attached</div>' : ""}`;
   t.appendChild(uDiv);
 
   const aDiv = document.createElement("div");
-  aDiv.className = "msg";
-  const hdrTitle = chosenProvider ? "☁ Cloud API" : "Local AI";
-  aDiv.innerHTML = `<div class="msg-hdr asst">${hdrTitle}</div><div class="msg-sources"></div><details class="msg-think" style="display:none"><summary>Reasoning</summary><pre></pre></details><div class="md-body"></div><div class="msg-stats"></div>`;
+  aDiv.className = "msg asst";
+  aDiv.innerHTML = `<div class="msg-asst-inner"><div class="msg-sources"></div><details class="msg-think" style="display:none"><summary>Reasoning</summary><pre></pre></details><div class="md-body"><span class="muted">Thinking…</span></div><div class="msg-foot-slot"></div></div>`;
   t.appendChild(aDiv);
-  t.scrollTop = t.scrollHeight;
+  scrollChatBottom();
 
   const srcEl = aDiv.querySelector(".msg-sources");
   const thinkBox = aDiv.querySelector(".msg-think");
   const thinkPre = thinkBox.querySelector("pre");
   const bodyEl = aDiv.querySelector(".md-body");
-  const statsEl = aDiv.querySelector(".msg-stats");
+  const footSlot = aDiv.querySelector(".msg-foot-slot");
 
-  let accText = "", accThink = "";
+  let accText = "", accThink = "", finalStats = null;
   await streamSSE({
     prompt: userText,
     history: chatHistory.slice(-8),
     image_data_url: imgUrl,
-    lang: document.getElementById("langSelect").value,
-    use_docs: document.getElementById("useDocsCheck").checked,
-    think: document.getElementById("thinkCheck").checked,
+    use_docs: useDocsEnabled && hasIndexedFiles,
+    think: thinkEnabled,
     backend: document.getElementById("backendSelect").value,
     provider_id: chosenProvider || "",
     model: document.getElementById("ollamaModelSelect").value || "qwen3.5:4b",
@@ -977,7 +1045,7 @@ async function sendAsk(overridePrompt = null, forceProviderId = null) {
     if (ev === "meta" && data.conv_id) {
       currentConvId = data.conv_id;
     } else if (ev === "sources" && Array.isArray(data)) {
-      srcEl.textContent = "Sources: " + data.map(s => `${s.file_path.split("/").pop()}:${s.start_line}-${s.end_line}`).join(", ");
+      srcEl.textContent = "From your files: " + data.map(s => `${s.file_path.split("/").pop()}:${s.start_line}-${s.end_line}`).join(", ");
     } else if (ev === "thinking") {
       thinkBox.style.display = "block";
       accThink += data.text || "";
@@ -986,22 +1054,23 @@ async function sendAsk(overridePrompt = null, forceProviderId = null) {
       accText += data.text || "";
       bodyEl.innerHTML = renderMarkdown(accText);
     } else if (ev === "stats") {
-      statsEl.textContent = `${data.tps} tok/s · ${data.tokens} tokens · ${data.elapsed_s}s · ${data.backend || ""}`;
+      finalStats = data;
     } else if (ev === "error") {
-      bodyEl.innerHTML += `<p style="color:var(--danger);font-weight:600">Error: ${escapeHtml(data.error || "Failed")}</p>`;
+      bodyEl.innerHTML = `<p style="color:var(--danger);font-weight:500">${escapeHtml(data.error || "Something went wrong")}</p>`;
     }
-    t.scrollTop = t.scrollHeight;
+    scrollChatBottom();
   });
 
   if (accText.trim()) {
     lastAnswerText = accText.trim();
     chatHistory.push({role: "user", content: userText}, {role: "assistant", content: lastAnswerText});
+    footSlot.innerHTML = makeAsstFoot(lastAnswerText, finalStats);
   }
   loadConversations();
   refreshStatus();
 }
 
-/* OCR & Vision */
+/* Scan */
 function setOcrImage(dataUrl) {
   ocrImageDataUrl = dataUrl;
   const img = document.getElementById("ocrPreviewImg");
@@ -1038,7 +1107,7 @@ async function renderPdfPage(page) {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify({data_url: ocrPdfDataUrl, page})
   }).then(x => x.json());
-  if (!r.ok) { toast(r.error || "PDF render failed"); return; }
+  if (!r.ok) { toast(r.error || "Could not render PDF"); return; }
   ocrPdfPages = r.pages || 1;
   ocrPdfPage = Math.max(1, Math.min(ocrPdfPages, page));
   document.getElementById("pdfNavBar").style.display = "flex";
@@ -1053,8 +1122,8 @@ function stepPdfPage(delta) {
 }
 
 async function snapMacScreen() {
-  switchTab("ocr");
-  toast("Select region on screen…");
+  switchTab("scan");
+  toast("Select an area on screen…");
   const r = await fetch("/api/capture/screen", {method: "POST"}).then(x => x.json());
   if (r.ok && r.data_url) {
     ocrPdfDataUrl = "";
@@ -1072,9 +1141,9 @@ async function pasteMacClipboard() {
     ocrPdfDataUrl = "";
     document.getElementById("pdfNavBar").style.display = "none";
     setOcrImage(r.data_url);
-    toast("Clipboard image loaded");
+    toast("Image pasted");
   } else {
-    toast(r.error || "Press Cmd+V to paste image");
+    toast(r.error || "Press ⌘V to paste an image");
   }
 }
 
@@ -1087,7 +1156,7 @@ function toggleOcrView() {
   ocrFormattedMode = !ocrFormattedMode;
   document.getElementById("ocrRawBox").style.display = ocrFormattedMode ? "none" : "block";
   document.getElementById("ocrFormattedBox").style.display = ocrFormattedMode ? "block" : "none";
-  document.getElementById("ocrModeBtn").textContent = ocrFormattedMode ? "Raw Text" : "Preview Markdown";
+  document.getElementById("ocrModeBtn").textContent = ocrFormattedMode ? "Raw Text" : "Preview";
   if (ocrFormattedMode) {
     document.getElementById("ocrFormattedBody").innerHTML = renderMarkdown(document.getElementById("ocrOutput").value);
   }
@@ -1095,7 +1164,7 @@ function toggleOcrView() {
 
 async function runOcr(prompt) {
   if (activeAbort) return;
-  if (!ocrImageDataUrl) { toast("Snap, paste, or open an image first"); return; }
+  if (!ocrImageDataUrl) { toast("Capture, paste, or open an image first"); return; }
   const out = document.getElementById("ocrOutput");
   out.value = "";
   document.getElementById("ocrFormattedBody").innerHTML = "";
@@ -1114,36 +1183,38 @@ async function runOcr(prompt) {
         document.getElementById("ocrFormattedBody").innerHTML = renderMarkdown(out.value);
       }
     } else if (ev === "stats") {
-      document.getElementById("ocrStatsLabel").textContent = `${data.tps} tok/s · ${data.elapsed_s}s`;
+      document.getElementById("ocrStatsLabel").textContent = `${data.elapsed_s}s · ${data.backend || ""}`;
     } else if (ev === "error") {
-      out.value += "\nError: " + (data.error || "Failed");
+      out.value += "\n" + (data.error || "Failed");
     }
   });
   refreshStatus();
 }
 
-function copyOcrOutput() { copyText(document.getElementById("ocrOutput").value.trim(), "OCR output copied"); }
+function copyOcrOutput() { copyText(document.getElementById("ocrOutput").value.trim(), "Copied"); }
 
 function sendOcrToAsk() {
   const txt = document.getElementById("ocrOutput").value.trim();
   if (ocrImageDataUrl) {
     askImageDataUrl = ocrImageDataUrl;
-    document.getElementById("askImgName").textContent = "ocr-capture.png";
+    document.getElementById("askImgName").textContent = "scan.png";
     document.getElementById("askImgChip").style.display = "inline-flex";
   }
   if (txt) {
-    document.getElementById("askInput").value = "Based on this OCR text:\n```\n" + txt + "\n```\n\nExplain: ";
+    document.getElementById("askInput").value = txt + "\n\n";
+    autoResizeInput();
   }
-  switchTab("ask");
+  switchTab("chat");
+  document.getElementById("askInput").focus();
 }
 
-/* Docs, Models & Setup */
+/* Engine, Cloud & Files */
 async function startModelDownload(modelId) {
   const r = await fetch("/api/models/download", {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify({model_id: modelId})
   }).then(x => x.json());
-  toast(r.message || "Download started");
+  toast(r.message || "Downloading…");
   pollDownload();
 }
 
@@ -1162,13 +1233,13 @@ function pollDownload() {
     if (d.status === "downloading") {
       row.style.display = "flex";
       document.getElementById("dlStatusText").textContent =
-        `[${d.file_index}/${d.file_count}] ${d.current_file}: ${d.downloaded_mb} / ${d.total_mb} MB (${d.percent}%, ${d.speed_mb_s} MB/s)`;
+        `${d.current_file} (${d.file_index}/${d.file_count}) — ${d.downloaded_mb} / ${d.total_mb} MB (${d.percent}%)`;
       document.getElementById("dlProgFill").style.width = `${d.percent}%`;
     } else {
       clearInterval(dlTimer);
       row.style.display = "none";
-      if (d.status === "completed") toast("Model download completed!");
-      else if (d.status === "error") toast("Download error: " + d.error);
+      if (d.status === "completed") toast("Model downloaded");
+      else if (d.status === "error") toast("Download failed: " + d.error);
       refreshStatus();
     }
   }, 600);
@@ -1177,7 +1248,7 @@ function pollDownload() {
 async function startLlamaServer() {
   const modelPath = document.getElementById("ggufSelect").value;
   const cpuOnly = document.getElementById("cpuOnlyCheck").checked;
-  toast("Starting NullMoth RTX 4060 server…");
+  toast("Starting on-device engine…");
   const r = await fetch("/api/server/start", {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify({model_path: modelPath, cpu_only: cpuOnly})
@@ -1186,29 +1257,11 @@ async function startLlamaServer() {
   setTimeout(refreshStatus, 800);
 }
 
-async function stopLlamaServer() {
-  const r = await fetch("/api/server/stop", {method: "POST"}).then(x => x.json());
-  toast(r.message || "Stopped");
-  refreshStatus();
-}
-
 async function freeVram() {
   await fetch("/api/server/stop", {method: "POST"});
   await fetch("/api/ollama/unload", {method: "POST"});
-  toast("VRAM released");
+  toast("Memory released");
   refreshStatus();
-}
-
-function quickStartOrStop() {
-  if (!statusData) return;
-  if (statusData.llama_server_running || (statusData.ollama_loaded && statusData.ollama_loaded.length)) {
-    freeVram();
-  } else if (statusData.gguf_files && statusData.gguf_files.length) {
-    startLlamaServer();
-  } else {
-    switchTab("docs");
-    startModelDownload("qwen3.5-4b");
-  }
 }
 
 function handleSetupAction() {
@@ -1216,14 +1269,13 @@ function handleSetupAction() {
   if (statusData.gguf_files && statusData.gguf_files.length) {
     startLlamaServer();
   } else {
-    switchTab("docs");
-    startModelDownload("qwen3.5-4b");
+    switchTab("settings");
   }
 }
 
 async function pickDocsFolder() {
   const r = await fetch("/api/docs/pick-folder", {method: "POST"}).then(x => x.json());
-  if (r.ok) { toast(`Indexed ${r.counts.indexed} files`); refreshStatus(); }
+  if (r.ok) { toast(`Added ${r.counts.indexed} files`); refreshStatus(); }
   else if (r.error) toast(r.error);
 }
 
@@ -1236,7 +1288,7 @@ async function removeFolder(path) {
 
 async function reindexAll() {
   const r = await fetch("/api/docs/reindex", {method: "POST"}).then(x => x.json());
-  toast(`Re-indexed: ${r.counts.indexed} updated`);
+  toast(`Updated ${r.counts.indexed} files`);
   refreshStatus();
 }
 
@@ -1245,32 +1297,28 @@ async function refreshStatus() {
     const st = await fetch("/api/status").then(x => x.json());
     statusData = st;
     const up = st.llama_server_running || st.ollama_running;
-    document.getElementById("sideDot").classList.toggle("on", up);
+    const hasCloud = !!(st.providers && st.providers.length);
+    document.getElementById("sideDot").classList.toggle("on", up || hasCloud);
 
-    const startBtn = document.getElementById("sideStartBtn");
     if (st.llama_server_running) {
-      document.getElementById("sideGpuState").textContent = "RTX 4060 Active";
-      document.getElementById("sideModelLabel").textContent = st.active_gguf || st.llama_models[0] || "NullMoth :8080";
-      startBtn.textContent = "Free VRAM";
+      document.getElementById("sideStatusText").textContent = "On-Device · Active";
     } else if (st.ollama_running) {
-      document.getElementById("sideGpuState").textContent = "Ollama Ready";
-      document.getElementById("sideModelLabel").textContent = st.ollama_loaded.length ? st.ollama_loaded[0].name : "Idle (3m sleep)";
-      startBtn.textContent = st.ollama_loaded.length ? "Free VRAM" : "Start GPU";
+      document.getElementById("sideStatusText").textContent = "On-Device · Ready";
+    } else if (hasCloud) {
+      document.getElementById("sideStatusText").textContent = "Cloud · Ready";
     } else {
-      document.getElementById("sideGpuState").textContent = "Server Stopped";
-      document.getElementById("sideModelLabel").textContent = (st.gguf_files && st.gguf_files.length) ? "Model ready on disk" : "No model downloaded";
-      startBtn.textContent = (st.gguf_files && st.gguf_files.length) ? "Start GPU" : "Download";
+      document.getElementById("sideStatusText").textContent = "On-Device · Standby";
     }
 
     const banner = document.getElementById("setupBanner");
-    if (!up) {
+    if (!up && !hasCloud) {
       banner.classList.add("show");
       if (st.gguf_files && st.gguf_files.length) {
-        document.getElementById("setupBannerText").textContent = "Qwen3.5-4B is ready on disk. Start your NullMoth RTX 4060 server to chat:";
-        document.getElementById("setupBannerBtn").textContent = "Start RTX 4060 Server";
+        document.getElementById("setupBannerText").textContent = "An on-device model is installed and ready to start.";
+        document.getElementById("setupBannerBtn").textContent = "Start Engine";
       } else {
-        document.getElementById("setupBannerText").textContent = "One-click setup: download Qwen 3.5 4B (Code + Vision/OCR, ~3.4 GB) right inside the app:";
-        document.getElementById("setupBannerBtn").textContent = "Download Qwen 3.5 4B";
+        document.getElementById("setupBannerText").textContent = "Download an on-device model or add a cloud provider in Settings to begin.";
+        document.getElementById("setupBannerBtn").textContent = "Open Settings";
       }
     } else {
       banner.classList.remove("show");
@@ -1278,7 +1326,7 @@ async function refreshStatus() {
 
     const hw = st.hardware || {};
     document.getElementById("gpuSummaryLine").textContent =
-      `${hw.gpu_name || "GPU"}${hw.metal ? " · " + hw.metal : ""} · NullMoth AI: ${hw.nullmoth_ai_staged ? "Staged" : "Not staged"}`;
+      `${hw.gpu_name || "Apple / Local Hardware"}${hw.metal ? " · " + hw.metal : ""}`;
 
     const catEl = document.getElementById("catalogRows");
     catEl.innerHTML = "";
@@ -1287,8 +1335,8 @@ async function refreshStatus() {
       row.className = "kv-row";
       row.innerHTML = `<div><b>${escapeHtml(m.name)}</b> <span class="muted">(${escapeHtml(m.size_label)})</span><div class="muted">${escapeHtml(m.description)}</div></div>`;
       const btn = document.createElement("button");
-      btn.className = m.installed ? "btn" : "btn primary";
-      btn.textContent = m.installed ? "Downloaded ✓" : "Download";
+      btn.className = m.installed ? "btn pill" : "btn primary pill";
+      btn.textContent = m.installed ? "Installed" : "Download";
       btn.disabled = m.installed;
       btn.onclick = () => startModelDownload(m.id);
       row.appendChild(btn);
@@ -1303,13 +1351,13 @@ async function refreshStatus() {
       for (const f of st.gguf_files) {
         const o = document.createElement("option");
         o.value = f.path;
-        o.textContent = `${f.name} (${f.size_gb} GB${f.mmproj ? " + Vision" : ""})`;
+        o.textContent = `${f.name} (${f.size_gb} GB)`;
         ggufSel.appendChild(o);
       }
       if ([...ggufSel.options].some(o => o.value === prevG)) ggufSel.value = prevG;
     } else {
       const o = document.createElement("option");
-      o.value = ""; o.textContent = "No .gguf downloaded yet";
+      o.value = ""; o.textContent = "No model downloaded";
       ggufSel.appendChild(o);
     }
 
@@ -1324,38 +1372,45 @@ async function refreshStatus() {
     }
     if ([...olSel.options].some(o => o.value === prevO)) olSel.value = prevO;
     document.getElementById("ollamaStatusLine").textContent =
-      st.ollama_running ? `Running (${models.length} model(s))` : "Not running on :11434";
+      st.ollama_running ? `Available (${models.length} model${models.length === 1 ? "" : "s"})` : "Not running";
 
     const ds = st.docs_stats;
-    document.getElementById("docsBadge").textContent = `(${ds.file_count} files)`;
+    hasIndexedFiles = ds.file_count > 0;
+    const filesPill = document.getElementById("filesPill");
+    filesPill.style.display = hasIndexedFiles ? "inline-flex" : "none";
+    if (hasIndexedFiles && !filesPill.dataset.init) {
+      useDocsEnabled = true;
+      filesPill.classList.add("on");
+      filesPill.dataset.init = "1";
+    }
     document.getElementById("docsStatsLine").textContent =
-      `${ds.folders.length} folders · ${ds.file_count} files · ${ds.chunk_count} chunks · ${(ds.db_size_bytes/1024).toFixed(0)} KB`;
+      `${ds.folders.length} folder${ds.folders.length === 1 ? "" : "s"} · ${ds.file_count} file${ds.file_count === 1 ? "" : "s"}`;
 
-    // Sync 3rd-party Cloud providers
+    // Cloud providers
     providerPresets = st.provider_presets || providerPresets;
     const engSel = document.getElementById("engineSelect");
     const prevEng = engSel.value;
-    engSel.innerHTML = '<option value="">Local (NullMoth / Ollama)</option>';
+    engSel.innerHTML = '<option value="">On-Device</option>';
     defaultCloudId = "";
     const pList = document.getElementById("cloudProviderList");
     pList.innerHTML = "";
     for (const p of st.providers || []) {
       const o = document.createElement("option");
       o.value = p.id;
-      o.textContent = `☁ ${p.name}`;
+      o.textContent = `Cloud · ${p.name}`;
       engSel.appendChild(o);
       if (p.is_default || !defaultCloudId) defaultCloudId = p.id;
 
       const row = document.createElement("div");
       row.className = "kv-row";
-      row.innerHTML = `<div><b>${p.is_default ? "★ " : ""}${escapeHtml(p.name)}</b> <span class="muted">(${escapeHtml(p.model)})</span><div class="muted">${escapeHtml(p.base_url)} · Key: ${escapeHtml(p.api_key_masked || "none")}</div></div>`;
+      row.innerHTML = `<div><b>${p.is_default ? "★ " : ""}${escapeHtml(p.name)}</b> <span class="muted">· ${escapeHtml(p.model)}</span><div class="muted">${escapeHtml(p.api_key_masked || "No key")}</div></div>`;
       const acts = document.createElement("div");
-      acts.className = "toolbar";
+      acts.className = "bar-row";
       const tBtn = document.createElement("button");
-      tBtn.className = "btn"; tBtn.textContent = "Test";
+      tBtn.className = "btn pill"; tBtn.textContent = "Test";
       tBtn.onclick = () => testCloudProvider(p.id, p.name);
       const dBtn = document.createElement("button");
-      dBtn.className = "btn"; dBtn.textContent = "Delete";
+      dBtn.className = "btn ghost"; dBtn.textContent = "Remove";
       dBtn.onclick = () => deleteCloudProvider(p.id);
       acts.appendChild(tBtn);
       acts.appendChild(dBtn);
@@ -1363,9 +1418,7 @@ async function refreshStatus() {
       pList.appendChild(row);
     }
     if ([...engSel.options].some(o => o.value === prevEng)) engSel.value = prevEng;
-    document.getElementById("retryCloudBtn").disabled = !defaultCloudId;
 
-    // Sync OS integration & power settings
     const cfg = st.settings || {};
     document.getElementById("launchLoginChk").checked = !!cfg.launch_at_login;
     document.getElementById("autoWakeChk").checked = cfg.auto_wake !== false;
@@ -1381,9 +1434,9 @@ async function refreshStatus() {
     for (const folder of ds.folders) {
       const row = document.createElement("div");
       row.className = "kv-row";
-      row.innerHTML = `<span style="word-break:break-all">${escapeHtml(folder)}</span>`;
+      row.innerHTML = `<span style="word-break:break-all;font-size:13px">${escapeHtml(folder)}</span>`;
       const btn = document.createElement("button");
-      btn.className = "btn"; btn.textContent = "Remove";
+      btn.className = "btn ghost"; btn.textContent = "Remove";
       btn.onclick = () => removeFolder(folder);
       row.appendChild(btn);
       fl.appendChild(row);
@@ -1394,15 +1447,13 @@ async function refreshStatus() {
 /* Command Palette */
 const COMMANDS = [
   {name: "New Chat", kbd: "⌘N", run: () => newChat()},
-  {name: "Quick Screen OCR (macOS Capture)", kbd: "⌘⇧S", run: () => snapMacScreen()},
-  {name: "Switch to Ask & Code", kbd: "⌘1", run: () => switchTab("ask")},
-  {name: "Switch to OCR & Vision", kbd: "⌘2", run: () => switchTab("ocr")},
-  {name: "Switch to Docs & Models", kbd: "⌘3", run: () => switchTab("docs")},
-  {name: "Toggle Local Docs Retrieval", kbd: "", run: () => { const c = document.getElementById("useDocsCheck"); c.checked = !c.checked; toast("Local Docs: " + (c.checked ? "ON" : "OFF")); }},
-  {name: "Toggle Deep Think Mode", kbd: "", run: () => { const c = document.getElementById("thinkCheck"); c.checked = !c.checked; toast("Deep Think: " + (c.checked ? "ON" : "OFF")); }},
-  {name: "Start NullMoth RTX 4060 Server", kbd: "", run: () => startLlamaServer()},
-  {name: "Stop Server & Free VRAM", kbd: "", run: () => freeVram()},
-  {name: "Export Current Chat as Markdown", kbd: "", run: () => exportCurrentChat()},
+  {name: "Capture Screen", kbd: "⌘⇧S", run: () => snapMacScreen()},
+  {name: "Go to Chat", kbd: "⌘1", run: () => switchTab("chat")},
+  {name: "Go to Scan", kbd: "⌘2", run: () => switchTab("scan")},
+  {name: "Go to Settings", kbd: "⌘3", run: () => switchTab("settings")},
+  {name: "Toggle Reasoning", kbd: "", run: () => { toggleThink(); toast("Reasoning " + (thinkEnabled ? "on" : "off")); }},
+  {name: "Export Chat as Markdown", kbd: "", run: () => exportCurrentChat()},
+  {name: "Release GPU Memory", kbd: "", run: () => freeVram()},
   {name: "Toggle Sidebar", kbd: "", run: () => toggleSidebar()},
 ];
 
@@ -1443,7 +1494,7 @@ document.getElementById("paletteInput").addEventListener("keydown", e => {
   else if (e.key === "Escape") { e.preventDefault(); togglePalette(); }
 });
 
-/* Cloud Providers, Power, & Voice Helpers */
+/* Cloud, Power & Voice */
 function onCloudPresetChange() {
   const k = document.getElementById("cloudPresetSel").value;
   const info = (providerPresets && providerPresets[k]) || {
@@ -1453,7 +1504,7 @@ function onCloudPresetChange() {
     openrouter: {label: "OpenRouter", base_url: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-sonnet-4.5"},
     deepseek: {label: "DeepSeek", base_url: "https://api.deepseek.com/v1", default_model: "deepseek-reasoner"},
     groq: {label: "Groq", base_url: "https://api.groq.com/openai/v1", default_model: "llama-3.3-70b-versatile"},
-    custom: {label: "Custom OpenAI", base_url: "http://127.0.0.1:8000/v1", default_model: "default"}
+    custom: {label: "Custom API", base_url: "http://127.0.0.1:8000/v1", default_model: "default"}
   }[k];
   if (!info) return;
   document.getElementById("cloudNameInp").value = info.label;
@@ -1470,12 +1521,12 @@ async function saveCloudProvider() {
     api_key: document.getElementById("cloudKeyInp").value.trim(),
     set_default: true
   };
-  if (!payload.base_url || !payload.model) { toast("Base URL & Model required"); return; }
+  if (!payload.base_url || !payload.model) { toast("Base URL and model are required"); return; }
   await fetch("/api/providers", {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
   });
   document.getElementById("cloudKeyInp").value = "";
-  toast("Saved 3rd-party Cloud API");
+  toast("Provider saved");
   refreshStatus();
 }
 
@@ -1487,13 +1538,13 @@ async function testCloudProvider(pid, name) {
 
 async function deleteCloudProvider(pid) {
   await fetch(`/api/providers/${pid}`, {method: "DELETE"});
-  toast("Removed provider");
+  toast("Provider removed");
   refreshStatus();
 }
 
 function retryLastWithCloud() {
-  if (!defaultCloudId) { toast("Configure a 3rd-party Cloud API in Docs & Models first"); return; }
-  if (!lastPromptText) { toast("Send a question first"); return; }
+  if (!defaultCloudId) { toast("Add a cloud provider in Settings first"); return; }
+  if (!lastPromptText) return;
   sendAsk(lastPromptText, defaultCloudId);
 }
 
@@ -1514,30 +1565,33 @@ async function savePowerSettings() {
   await fetch("/api/settings", {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
   });
-  toast("Saved power & auto-sleep settings");
+  toast("Settings saved");
 }
 
 function toggleVoiceMic() {
   voiceRecording = !voiceRecording;
-  document.getElementById("askMicBtn").classList.toggle("danger", voiceRecording);
+  document.getElementById("askMicBtn").classList.toggle("rec", voiceRecording);
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) {
     window.webkit.messageHandlers.localai.postMessage({action: voiceRecording ? "voiceStart" : "voiceStop"});
   } else {
-    toast("On-device Speech works inside the native macOS Local AI.app");
+    toast("Voice dictation is available inside the native macOS app");
     voiceRecording = false;
-    document.getElementById("askMicBtn").classList.remove("danger");
+    document.getElementById("askMicBtn").classList.remove("rec");
   }
 }
 
 window.onVoiceTranscript = function(text, isFinal) {
-  if (text) document.getElementById("askInput").value = text;
+  if (text) {
+    document.getElementById("askInput").value = text;
+    autoResizeInput();
+  }
   if (isFinal) {
     voiceRecording = false;
-    document.getElementById("askMicBtn").classList.remove("danger");
+    document.getElementById("askMicBtn").classList.remove("rec");
   }
 };
 
-/* Globals exposed for Swift Menu Bar & URL Scheme */
+/* Swift Bridge Globals */
 window.quickScreenOcr = snapMacScreen;
 window.newChat = newChat;
 window.togglePalette = togglePalette;
@@ -1545,7 +1599,9 @@ window.switchTab = switchTab;
 onCloudPresetChange();
 
 /* Input & Shortcuts */
-document.getElementById("askInput").addEventListener("keydown", e => {
+const askInputEl = document.getElementById("askInput");
+askInputEl.addEventListener("input", autoResizeInput);
+askInputEl.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAsk(); }
 });
 document.getElementById("ocrCustomPrompt").addEventListener("keydown", e => {
@@ -1578,12 +1634,12 @@ document.addEventListener("paste", async e => {
   if (!imgItem) return;
   e.preventDefault();
   const url = await fileToDataUrl(imgItem.getAsFile());
-  if (document.getElementById("view-ask").classList.contains("active")) {
+  if (document.getElementById("view-chat").classList.contains("active")) {
     askImageDataUrl = url;
     document.getElementById("askImgName").textContent = "pasted-image.png";
     document.getElementById("askImgChip").style.display = "inline-flex";
   } else {
-    switchTab("ocr");
+    switchTab("scan");
     setOcrImage(url);
   }
 });
@@ -1596,18 +1652,18 @@ document.addEventListener("keydown", e => {
   }
   if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); togglePalette(); }
   if (mod && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); }
-  if (mod && e.key === "1") { e.preventDefault(); switchTab("ask"); }
-  if (mod && e.key === "2") { e.preventDefault(); switchTab("ocr"); }
-  if (mod && e.key === "3") { e.preventDefault(); switchTab("docs"); }
+  if (mod && e.key === "1") { e.preventDefault(); switchTab("chat"); }
+  if (mod && e.key === "2") { e.preventDefault(); switchTab("scan"); }
+  if (mod && e.key === "3") { e.preventDefault(); switchTab("settings"); }
   if (mod && e.shiftKey && e.key.toLowerCase() === "s") { e.preventDefault(); snapMacScreen(); }
 });
 
 document.getElementById("docsSearchInput").addEventListener("input", async e => {
   const q = e.target.value.trim();
   const out = document.getElementById("docsSearchOut");
-  if (!q) { out.textContent = "Type above to test instant local retrieval (0 GPU usage)."; return; }
+  if (!q) { out.textContent = "Add a folder to search notes, PDFs, and documents offline."; return; }
   const r = await fetch("/api/docs/search?q=" + encodeURIComponent(q)).then(x => x.json());
-  if (!r.hits || !r.hits.length) { out.textContent = "No matching chunks found."; return; }
+  if (!r.hits || !r.hits.length) { out.textContent = "No matches found."; return; }
   out.textContent = r.hits.map(h => `${h.file_path}:${h.start_line}-${h.end_line}\n  ${h.content.slice(0, 260).replace(/\n/g, " ")}`).join("\n\n");
 });
 

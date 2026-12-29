@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-2.0.0}"
+VERSION="${VERSION:-2.1.0}"
 APP_NAME="Local AI.app"
 BUILD_DIR="$ROOT_DIR/build"
 DIST_DIR="$ROOT_DIR/dist"
@@ -105,7 +105,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <array>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Proofread (Replace)</string></dict>
+      <dict><key>default</key><string>Local AI/Proofread</string></dict>
       <key>NSMessage</key><string>proofreadText</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
@@ -113,7 +113,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Rewrite Clearly (Replace)</string></dict>
+      <dict><key>default</key><string>Local AI/Rewrite</string></dict>
       <key>NSMessage</key><string>rewriteText</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
@@ -121,7 +121,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Make Concise (Replace)</string></dict>
+      <dict><key>default</key><string>Local AI/Make Concise</string></dict>
       <key>NSMessage</key><string>conciseText</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
@@ -129,7 +129,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Translate EN↔VI (Replace)</string></dict>
+      <dict><key>default</key><string>Local AI/Translate</string></dict>
       <key>NSMessage</key><string>translateText</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
@@ -137,35 +137,35 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Summarize in HUD</string></dict>
+      <dict><key>default</key><string>Local AI/Summarize</string></dict>
       <key>NSMessage</key><string>summarizeText</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Explain or Fix Code</string></dict>
+      <dict><key>default</key><string>Local AI/Explain</string></dict>
       <key>NSMessage</key><string>explainCodeText</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/OCR File to Clipboard</string></dict>
+      <dict><key>default</key><string>Local AI/Scan File to Clipboard</string></dict>
       <key>NSMessage</key><string>ocrFiles</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Explain File in HUD</string></dict>
+      <dict><key>default</key><string>Local AI/Explain File</string></dict>
       <key>NSMessage</key><string>explainFiles</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>
     </dict>
     <dict>
       <key>NSMenuItem</key>
-      <dict><key>default</key><string>Local AI/Index Folder for Docs</string></dict>
+      <dict><key>default</key><string>Local AI/Add Folder to My Files</string></dict>
       <key>NSMessage</key><string>indexFolders</string>
       <key>NSPortName</key><string>LocalAI</string>
       <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>

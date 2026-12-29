@@ -178,9 +178,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             triggerWritingToolsHud()
         case "visual":
             triggerVisualIntelligence()
-        case "docs":
+        case "docs", "settings":
             showMainWindow()
-            webView.evaluateJavaScript("window.switchTab && window.switchTab('docs')", completionHandler: nil)
+            webView.evaluateJavaScript("window.switchTab && window.switchTab('settings')", completionHandler: nil)
         default:
             openHud(payload: ["mode": "ask", "prompt": q, "auto_run": !q.isEmpty])
         }
@@ -261,18 +261,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             } else {
                 btn.title = "AI"
             }
-            btn.toolTip = "Local AI (NullMoth RTX 4060 + Cloud)"
+            btn.toolTip = "Local AI"
         }
 
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Quick Ask HUD (⌘⌥Space)", action: #selector(toggleHud), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Instant Screen OCR (⌘⇧⌥O)", action: #selector(triggerHeadlessOcr), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Quick Ask (⌘⌥Space)", action: #selector(toggleHud), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Scan Screen to Clipboard (⌘⇧⌥O)", action: #selector(triggerHeadlessOcr), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Writing Tools (⌘⇧⌥W)", action: #selector(triggerWritingToolsHud), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Ask About Screen (⌘⇧⌥E)", action: #selector(triggerVisualIntelligence), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Open Full Local AI", action: #selector(showMainWindowObjc), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Open Local AI", action: #selector(showMainWindowObjc), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "New Chat", action: #selector(triggerNewChat), keyEquivalent: ""))
-        pinMenuItem = NSMenuItem(title: "Pin Main Window on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "")
+        pinMenuItem = NSMenuItem(title: "Keep Window on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "")
         menu.addItem(pinMenuItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Local AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -364,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         webView.loadHTMLString(
             """
             <html><body style="font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#8e8e93;background:transparent;">
-            <div>Starting Local AI (NullMoth RTX 4060 + Cloud)…</div>
+            <div>Starting Local AI…</div>
             </body></html>
             """,
             baseURL: nil

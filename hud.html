@@ -6,90 +6,99 @@
 <title>Local AI HUD</title>
 <style>
   :root {
-    --bg: rgba(245, 246, 250, 0.78);
-    --surface: rgba(255, 255, 255, 0.88);
-    --border: rgba(0, 0, 0, 0.10);
-    --text: #1c1c1e;
+    --bg: rgba(246, 246, 248, 0.80);
+    --surface: rgba(255, 255, 255, 0.86);
+    --border: rgba(0, 0, 0, 0.08);
+    --text: #1d1d1f;
     --muted: #6e6e73;
     --accent: #007aff;
     --danger: #ff3b30;
-    --code-bg: #f1f3f6;
+    --code-bg: #f2f3f5;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: rgba(24, 24, 28, 0.72);
-      --surface: rgba(38, 38, 44, 0.84);
-      --border: rgba(255, 255, 255, 0.13);
+      --bg: rgba(26, 26, 30, 0.76);
+      --surface: rgba(42, 42, 48, 0.82);
+      --border: rgba(255, 255, 255, 0.11);
       --text: #f5f5f7;
       --muted: #98989d;
       --accent: #0a84ff;
       --danger: #ff453a;
-      --code-bg: #141418;
+      --code-bg: #16161a;
     }
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; height: 100%; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-    font-size: 13.5px; line-height: 1.48; overflow: hidden;
+    font-size: 13.5px; line-height: 1.5; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
   }
-  .hud { display: flex; flex-direction: column; height: 100vh; padding: 12px 14px; gap: 9px; }
-  .bar { display: flex; align-items: center; gap: 7px; -webkit-app-region: drag; }
+  .hud { display: flex; flex-direction: column; height: 100vh; padding: 14px 16px; gap: 10px; }
+  .bar { display: flex; align-items: center; gap: 8px; -webkit-app-region: drag; }
   .bar * { -webkit-app-region: no-drag; }
   .spacer { flex: 1; }
   .btn, .sel {
     font-family: inherit; font-size: 12px; font-weight: 500;
     border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    padding: 5px 10px; border-radius: 8px; cursor: pointer; outline: none;
+    padding: 5px 10px; border-radius: 999px; cursor: pointer; outline: none;
   }
-  .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
-  .btn.danger { background: var(--danger); border-color: transparent; color: #fff; }
-  .btn.rec { background: var(--danger); color: #fff; border-color: transparent; }
-  .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .btn:hover { filter: brightness(0.95); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: rgba(128,128,128,0.12); color: var(--text); }
+  .btn.icon {
+    width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center;
+    justify-content: center; border-radius: 50%; border-color: transparent; background: transparent; color: var(--muted);
+  }
+  .btn.icon:hover { background: rgba(128,128,128,0.14); color: var(--text); }
+  .btn.send { background: var(--accent); color: #fff; border-color: transparent; }
+  .btn.send:hover { filter: brightness(1.08); }
+  .btn.rec, .btn.danger { background: var(--danger); color: #fff; border-color: transparent; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
   .pill {
     border: 1px solid var(--border); background: var(--surface); color: var(--text);
-    padding: 4px 9px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; cursor: pointer;
   }
   .pill:hover { border-color: var(--accent); color: var(--accent); }
   .prompt-row {
-    display: flex; align-items: center; gap: 6px; padding: 6px 8px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 14px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 22px;
   }
   .prompt-row input {
     flex: 1; border: 0; background: transparent; color: var(--text);
     font-size: 14px; outline: none; font-family: inherit;
   }
   .thumb-row {
-    display: none; align-items: center; gap: 8px; padding: 5px 8px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; font-size: 12px;
+    display: none; align-items: center; gap: 10px; padding: 6px 10px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; font-size: 12px;
   }
-  .thumb-row img { height: 42px; border-radius: 5px; }
+  .thumb-row img { height: 40px; border-radius: 6px; }
   .out {
-    flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
     white-space: pre-wrap; word-break: break-word;
   }
   .out pre {
-    background: var(--code-bg); padding: 9px 11px; border-radius: 8px; overflow-x: auto;
+    background: var(--code-bg); padding: 10px 12px; border-radius: 9px; overflow-x: auto;
     font-family: "SF Mono", Menlo, monospace; font-size: 12px; border: 1px solid var(--border);
   }
   .out code { font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
-  .muted { color: var(--muted); font-size: 11.5px; }
+  .muted { color: var(--muted); font-size: 12px; }
   .foot { display: flex; align-items: center; gap: 8px; }
 </style>
 </head>
 <body>
 <div class="hud">
   <div class="bar">
-    <select class="sel" id="engineSel" title="Local GPU or 3rd-Party Cloud API">
-      <option value="">Local · NullMoth RTX 4060</option>
+    <select class="sel" id="engineSel" title="Choose model">
+      <option value="">On-Device</option>
     </select>
-    <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
-      <input type="checkbox" id="docsChk" checked> Local Docs
+    <label class="muted" id="docsWrap" style="display:none;align-items:center;gap:4px;cursor:pointer">
+      <input type="checkbox" id="docsChk"> My Files
     </label>
     <span class="spacer"></span>
-    <button class="btn" onclick="openFull()">Full App</button>
-    <button class="btn" onclick="hideHud()" title="Esc">✕</button>
+    <button class="btn ghost" onclick="openFull()">Open App</button>
+    <button class="btn icon" onclick="hideHud()" title="Close (Esc)">✕</button>
   </div>
 
   <div class="pills" id="writingPills" style="display:none">
@@ -97,29 +106,29 @@
     <button class="pill" onclick="runTool('rewrite')">Rewrite</button>
     <button class="pill" onclick="runTool('concise')">Concise</button>
     <button class="pill" onclick="runTool('summarize')">Summarize</button>
-    <button class="pill" onclick="runTool('translate')">Translate EN↔VI</button>
-    <button class="pill" onclick="runTool('explain')">Explain / Fix Code</button>
+    <button class="pill" onclick="runTool('translate')">Translate</button>
+    <button class="pill" onclick="runTool('explain')">Explain</button>
   </div>
 
   <div class="thumb-row" id="thumbRow">
     <img id="thumbImg" alt="capture">
-    <span class="muted" style="flex:1" id="thumbLabel">Screen capture attached</span>
-    <button class="btn" onclick="clearImage()">Remove</button>
+    <span class="muted" style="flex:1" id="thumbLabel">Screen capture</span>
+    <button class="btn ghost" onclick="clearImage()">Remove</button>
   </div>
 
   <div class="prompt-row">
-    <input id="promptInp" placeholder="Ask Local AI or 3rd-party Cloud… (Enter to ask, Esc to hide)">
-    <button class="btn" id="micBtn" onclick="toggleMic()" title="On-device macOS Speech">🎤</button>
-    <button class="btn" onclick="snapScreen()" title="Visual Intelligence screen capture">📷</button>
-    <button class="btn danger" id="stopBtn" style="display:none" onclick="stopRun()">Stop</button>
-    <button class="btn primary" id="askBtn" onclick="runAsk()">Ask</button>
+    <input id="promptInp" placeholder="Ask anything…">
+    <button class="btn icon" id="micBtn" onclick="toggleMic()" title="Voice input">🎤</button>
+    <button class="btn icon" onclick="snapScreen()" title="Capture screen">📷</button>
+    <button class="btn icon danger" id="stopBtn" style="display:none" onclick="stopRun()" title="Stop">■</button>
+    <button class="btn icon send" id="askBtn" onclick="runAsk()" title="Send">↑</button>
   </div>
 
-  <div class="out" id="outBox"><span class="muted">Ready. Press ⌘⌥Space anytime to summon over any full-screen app.</span></div>
+  <div class="out" id="outBox"><span class="muted">Ready.</span></div>
 
   <div class="foot">
-    <button class="btn" onclick="copyOut()">Copy</button>
-    <button class="btn" id="cloudRetryBtn" onclick="retryWithCloud()">☁ Retry with Cloud</button>
+    <button class="btn ghost" onclick="copyOut()">Copy</button>
+    <button class="btn ghost" id="cloudRetryBtn" style="display:none" onclick="retryWithCloud()">Retry in Cloud</button>
     <span class="spacer"></span>
     <span class="muted" id="statsLbl"></span>
   </div>
@@ -132,6 +141,7 @@ let contextText = "";
 let lastPrompt = "";
 let lastOut = "";
 let defaultCloudId = "";
+let hasIndexedFiles = false;
 let isRecording = false;
 
 function postSwift(msg) {
@@ -157,27 +167,29 @@ function renderLite(src) {
 
 async function loadEngines() {
   try {
-    const r = await fetch("/api/providers").then(x => x.json());
+    const st = await fetch("/api/status").then(x => x.json());
     const sel = document.getElementById("engineSel");
     const prev = sel.value;
-    sel.innerHTML = '<option value="">Local · NullMoth RTX 4060</option>';
+    sel.innerHTML = '<option value="">On-Device</option>';
     defaultCloudId = "";
-    for (const p of r.providers || []) {
+    for (const p of st.providers || []) {
       const o = document.createElement("option");
       o.value = p.id;
-      o.textContent = `☁ ${p.name}`;
+      o.textContent = `Cloud · ${p.name}`;
       sel.appendChild(o);
       if (p.is_default || !defaultCloudId) defaultCloudId = p.id;
     }
     if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
-    document.getElementById("cloudRetryBtn").disabled = !defaultCloudId;
+    document.getElementById("cloudRetryBtn").style.display = defaultCloudId ? "inline-flex" : "none";
+    hasIndexedFiles = !!(st.docs_stats && st.docs_stats.file_count > 0);
+    document.getElementById("docsWrap").style.display = hasIndexedFiles ? "inline-flex" : "none";
   } catch {}
 }
 
 function setImage(url, label) {
   imageDataUrl = url || "";
   document.getElementById("thumbImg").src = imageDataUrl;
-  document.getElementById("thumbLabel").textContent = label || "Screen capture attached";
+  document.getElementById("thumbLabel").textContent = label || "Screen capture";
   document.getElementById("thumbRow").style.display = imageDataUrl ? "flex" : "none";
 }
 function clearImage() { setImage("", ""); }
@@ -185,7 +197,7 @@ function clearImage() { setImage("", ""); }
 async function snapScreen() {
   const r = await fetch("/api/capture/screen", {method: "POST"}).then(x => x.json());
   if (r.ok && r.data_url) {
-    setImage(r.data_url, "Visual Intelligence capture");
+    setImage(r.data_url, "Screen capture");
     const inp = document.getElementById("promptInp");
     if (!inp.value.trim()) inp.value = "Explain what is on my screen and help me with it.";
     inp.focus();
@@ -212,16 +224,16 @@ window.hudLoad = function(payload) {
   const mode = (payload && payload.mode) || "ask";
   contextText = (payload && payload.text) || "";
   document.getElementById("writingPills").style.display = (mode === "writing" || mode === "inspect") ? "flex" : "none";
-  document.getElementById("docsChk").checked = mode === "ask";
+  document.getElementById("docsChk").checked = mode === "ask" && hasIndexedFiles;
   if (payload && payload.image_data_url) setImage(payload.image_data_url, payload.image_label || "Screen capture");
   else if (mode !== "visual") clearImage();
 
   const inp = document.getElementById("promptInp");
   inp.value = (payload && payload.prompt) || "";
   if (mode === "writing" && contextText) {
-    document.getElementById("outBox").innerHTML = `<span class="muted">Selection loaded (${contextText.length} chars). Pick a Writing Tool above or type an instruction.</span>`;
+    document.getElementById("outBox").innerHTML = `<span class="muted">Selection loaded (${contextText.length} characters). Choose a tool above or type an instruction.</span>`;
   } else if (!inp.value) {
-    document.getElementById("outBox").innerHTML = `<span class="muted">Ready. Type a question or click 📷 / 🎤.</span>`;
+    document.getElementById("outBox").innerHTML = `<span class="muted">Ready.</span>`;
   }
   inp.focus();
   if (payload && payload.auto_run && (inp.value || contextText)) {
@@ -232,18 +244,18 @@ window.hudLoad = function(payload) {
 
 function stopRun() {
   if (activeAbort) { activeAbort.abort(); activeAbort = null; }
-  document.getElementById("askBtn").style.display = "inline-block";
+  document.getElementById("askBtn").style.display = "inline-flex";
   document.getElementById("stopBtn").style.display = "none";
 }
 
 function runTool(tool) {
   const map = {
     proofread: "Fix grammar, spelling, and punctuation only. Output ONLY the corrected text:\n\n",
-    rewrite: "Rewrite clearly and professionally. Output ONLY the rewritten text:\n\n",
-    concise: "Make this shorter and clearer. Output ONLY the shortened text:\n\n",
+    rewrite: "Rewrite clearly, naturally, and professionally. Output ONLY the rewritten text:\n\n",
+    concise: "Make this shorter and clearer while keeping all key facts. Output ONLY the shortened text:\n\n",
     summarize: "Summarize the key points concisely:\n\n",
-    translate: "Translate cleanly between English and Vietnamese. Output ONLY the translation:\n\n",
-    explain: "Explain this code or text and point out any bugs or fixes:\n\n"
+    translate: "Translate this text cleanly and naturally into English (or the requested language). Output ONLY the translation:\n\n",
+    explain: "Explain this clearly and concisely, noting any issues or improvements:\n\n"
   };
   const src = contextText || document.getElementById("promptInp").value.trim();
   if (!src) return;
@@ -256,12 +268,12 @@ function runAsk() {
   if (contextText && p) full = `${p}\n\n${contextText}`;
   else if (!full && imageDataUrl) full = "Explain what is shown in this image.";
   if (!full) return;
-  execute(full, document.getElementById("docsChk").checked, document.getElementById("engineSel").value);
+  execute(full, document.getElementById("docsChk").checked && hasIndexedFiles, document.getElementById("engineSel").value);
 }
 
 function retryWithCloud() {
   if (!defaultCloudId || !lastPrompt) return;
-  execute(lastPrompt, document.getElementById("docsChk").checked, defaultCloudId);
+  execute(lastPrompt, document.getElementById("docsChk").checked && hasIndexedFiles, defaultCloudId);
 }
 
 async function execute(prompt, useDocs, providerId) {
@@ -272,7 +284,7 @@ async function execute(prompt, useDocs, providerId) {
   out.innerHTML = '<span class="muted">Thinking…</span>';
   document.getElementById("statsLbl").textContent = "";
   document.getElementById("askBtn").style.display = "none";
-  document.getElementById("stopBtn").style.display = "inline-block";
+  document.getElementById("stopBtn").style.display = "inline-flex";
 
   activeAbort = new AbortController();
   let acc = "";
@@ -307,9 +319,9 @@ async function execute(prompt, useDocs, providerId) {
           out.innerHTML = renderLite(acc);
           out.scrollTop = out.scrollHeight;
         } else if (ev === "stats") {
-          document.getElementById("statsLbl").textContent = `${d.tps} tok/s · ${d.elapsed_s}s · ${d.backend || ""}`;
+          document.getElementById("statsLbl").textContent = `${d.elapsed_s}s · ${d.backend || ""}`;
         } else if (ev === "error") {
-          out.innerHTML = `<span style="color:var(--danger);font-weight:600">Error: ${escapeHtml(d.error || "Failed")}</span>`;
+          out.innerHTML = `<span style="color:var(--danger);font-weight:500">${escapeHtml(d.error || "Something went wrong")}</span>`;
         }
       }
     }
@@ -318,7 +330,7 @@ async function execute(prompt, useDocs, providerId) {
     if (e.name !== "AbortError") out.innerHTML = `<span style="color:var(--danger)">${escapeHtml(String(e))}</span>`;
   } finally {
     activeAbort = null;
-    document.getElementById("askBtn").style.display = "inline-block";
+    document.getElementById("askBtn").style.display = "inline-flex";
     document.getElementById("stopBtn").style.display = "none";
   }
 }

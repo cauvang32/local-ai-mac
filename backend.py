@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency local HTTP backend for Local AI on macOS Tahoe + NullMoth + 3rd-Party Cloud APIs."""
+"""Zero-dependency local HTTP backend for Local AI on macOS."""
 
 from __future__ import annotations
 
@@ -49,9 +49,9 @@ LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / "dev.quocanh.loca
 MODEL_CATALOG = [
     {
         "id": "qwen3.5-4b",
-        "name": "Qwen 3.5 4B (Code + Vision/OCR)",
+        "name": "Qwen 3.5 4B",
         "size_label": "~3.4 GB",
-        "description": "Recommended balance for Python/C++/Rust/Swift and accurate screen OCR.",
+        "description": "Recommended all-around on-device model for chat, writing, and screen scanning.",
         "files": [
             {
                 "filename": "Qwen3.5-4B-Q4_K_M.gguf",
@@ -65,9 +65,9 @@ MODEL_CATALOG = [
     },
     {
         "id": "qwen3.5-2b",
-        "name": "Qwen 3.5 2B (Ultra-Light + Vision/OCR)",
+        "name": "Qwen 3.5 2B",
         "size_label": "~2.0 GB",
-        "description": "Smallest multimodal model for instant OCR and quick syntax lookups.",
+        "description": "Lighter, faster on-device model for quick replies and text scanning.",
         "files": [
             {
                 "filename": "Qwen3.5-2B-Q4_K_M.gguf",
@@ -92,40 +92,19 @@ IGNORED_DIRS = {
     ".venv", "venv", ".mypy_cache", ".pytest_cache", ".cache", "DerivedData",
 }
 
-LANGUAGE_PROMPTS = {
-    "General": (
-        "You are a concise, accurate AI assistant. "
-        "Give direct, practical answers with clean code examples when relevant."
-    ),
-    "Python": (
-        "You are an expert Python 3.12+ developer. Give idiomatic, type-annotated, "
-        "practical answers and concise runnable examples."
-    ),
-    "C++": (
-        "You are an expert modern C++ (C++20/C++23) systems programmer. Give clean, "
-        "memory-safe examples with exact headers and compiler flags when helpful."
-    ),
-    "Rust": (
-        "You are an expert Rust developer. Provide idiomatic, borrow-checker-clean "
-        "code with exact crate/std imports and brief explanations of lifetimes or errors."
-    ),
-    "Swift": (
-        "You are an expert Swift 6 & macOS developer. Provide clean, idiomatic Swift "
-        "code using modern concurrency and Apple frameworks."
-    ),
-    "macOS / Shell": (
-        "You are an expert macOS and Zsh/Bash engineer. Provide safe, accurate "
-        "commands and brief explanations."
-    ),
-}
+UNIVERSAL_SYSTEM_PROMPT = (
+    "You are a helpful, clear, and concise AI assistant. "
+    "Adapt naturally to whatever the user asks—writing, research, summarization, "
+    "translation, math, everyday tasks, or programming—and answer directly without filler."
+)
 
 TRANSFORM_PROMPTS = {
     "proofread": "Fix grammar, spelling, and punctuation only. Preserve tone and meaning. Output ONLY the corrected text:\n\n",
     "rewrite": "Rewrite this clearly, naturally, and professionally. Output ONLY the rewritten text:\n\n",
     "concise": "Make this shorter and clearer while keeping all key facts. Output ONLY the shortened text:\n\n",
-    "translate": "Translate cleanly between English and Vietnamese (English->Vietnamese or Vietnamese->English, keeping technical terms accurate). Output ONLY the translation:\n\n",
+    "translate": "Translate this text cleanly and naturally into English (or if it is already in English, into the requested language). Preserve formatting and tone. Output ONLY the translation:\n\n",
     "summarize": "Summarize the key points in concise bullet points:\n\n",
-    "explain": "Explain clearly what this code or text does and highlight any bugs or fixes:\n\n",
+    "explain": "Explain this clearly and concisely, highlighting any important details or potential improvements:\n\n",
 }
 
 
@@ -413,7 +392,7 @@ class LocalStore:
         conv = self.get_conversation(conv_id)
         if conv is None:
             return None
-        lines = [f"# {conv['title']}", f"*Preset: {conv['lang']}*", ""]
+        lines = [f"# {conv['title']}", ""]
         for m in conv["messages"]:
             who = "You" if m["role"] == "user" else "Local AI"
             lines.append(f"## {who}")
@@ -751,7 +730,7 @@ def is_on_battery() -> bool:
 
 
 class RuntimeState:
-    """Manages NullMoth llama-server with Auto-Wake and Idle Auto-Sleep VRAM watchdog."""
+    """Manages local llama-server with Auto-Wake and Idle Auto-Sleep GPU watchdog."""
 
     def __init__(self, models_dir: Path, settings_store: SettingsStore) -> None:
         self.models_dir = Path(models_dir)
@@ -856,7 +835,7 @@ class RuntimeState:
     def start_llama_server(self, model_path: str, cpu_only: bool = False, wait_sec: float = 5.0) -> tuple[bool, str]:
         bin_path = self.find_llama_server_bin()
         if not bin_path:
-            return False, "llama-server binary not found. Run /Library/NullMoth/ai/ai_install.sh on macOS first."
+            return False, "llama-server not found. Install llama.cpp (e.g. brew install llama.cpp) or use Ollama / Cloud."
         mpath = Path(model_path).expanduser()
         if not mpath.is_file():
             return False, f"GGUF model not found: {mpath}"
@@ -892,10 +871,10 @@ class RuntimeState:
                     self.last_server_error = err_out or f"Exited with code {proc.returncode}"
                 return False, f"llama-server failed to start: {self.last_server_error}"
             if _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.6) or _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.6):
-                return True, f"Started {mpath.name} on RTX 4060 (:8080)"
+                return True, f"Started {mpath.name} on local engine (:8080)"
             time.sleep(0.35)
 
-        return True, f"Starting {mpath.name} on :8080 (loading weights into VRAM…)"
+        return True, f"Starting {mpath.name} (loading model…)"
 
     def stop_llama_server(self) -> tuple[bool, str]:
         with self._proc_lock:
@@ -1570,7 +1549,7 @@ def make_handler(
                     f"{ctx}\n\nUser question:\n{prompt}"
                 )
 
-            sys_prompt = LANGUAGE_PROMPTS.get(lang, LANGUAGE_PROMPTS["General"])
+            sys_prompt = UNIVERSAL_SYSTEM_PROMPT
             acc_content: list[str] = []
             acc_thinking: list[str] = []
             stats_out: dict[str, Any] = {}
@@ -1602,8 +1581,8 @@ def make_handler(
                             chosen = "ollama"
                         else:
                             raise RuntimeError(
-                                "No local AI server running on :8080 or :11434. "
-                                "Download Qwen 3.5 4B or select a 3rd-Party Cloud API."
+                                "No on-device engine is running. "
+                                "Download a model in Settings or choose a Cloud provider."
                             )
                     elif chosen == "llama-server":
                         runtime.ensure_llama_running(cpu_only=cpu_only)
@@ -1685,7 +1664,7 @@ def make_handler(
                         self._sse_event("content", {"text": content})
             elapsed = max(0.05, time.time() - t0)
             tokens = usage_tokens or chunk_count
-            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tokens / elapsed, 1), "backend": "NullMoth RTX 4060"}
+            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tokens / elapsed, 1), "backend": "On-Device"}
 
         def _stream_ollama(
             self, model: str, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
@@ -1749,13 +1728,13 @@ def make_handler(
             elapsed = max(0.05, time.time() - t0)
             tokens = eval_count or max(1, len("".join(acc_content + acc_thinking)) // 4)
             tps = (eval_count / (eval_ns / 1e9)) if (eval_count > 0 and eval_ns > 0) else (tokens / elapsed)
-            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tps, 1), "backend": "Ollama (CPU)" if cpu_only else "Ollama"}
+            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tps, 1), "backend": "On-Device (CPU)" if cpu_only else "On-Device"}
 
     return Handler
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Local AI macOS + NullMoth + Cloud backend")
+    parser = argparse.ArgumentParser(description="Local AI macOS backend")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", type=str, default=str(DEFAULT_DB_PATH))
     parser.add_argument("--models-dir", type=str, default=str(DEFAULT_MODELS_DIR))
