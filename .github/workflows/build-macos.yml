@@ -108,13 +108,16 @@ jobs:
           PY
 
       - name: Import macOS code-signing certificate (if configured)
-        if: ${{ secrets.MACOS_CERT_P12 != '' }}
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           MACOS_CERT_IDENTITY: ${{ secrets.MACOS_CERT_IDENTITY }}
         run: |
           set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12:-}" ]]; then
+            echo "MACOS_CERT_P12 secret not set; falling back to ad-hoc signing."
+            exit 0
+          fi
           CERT_P12="$RUNNER_TEMP/localai-cert.p12"
           CERT_PEM="$RUNNER_TEMP/localai-cert.pem"
           KEYCHAIN="$RUNNER_TEMP/localai-build.keychain-db"
@@ -157,13 +160,16 @@ jobs:
           fi
 
       - name: Notarize DMG (optional when Apple Developer ID credentials are set)
-        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Apple notarization credentials not set; skipping notarization."
+            exit 0
+          fi
           xcrun notarytool submit dist/LocalAI-macOS-Universal.dmg \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_APP_PASSWORD" \
