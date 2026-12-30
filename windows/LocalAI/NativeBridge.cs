@@ -178,6 +178,20 @@ public sealed class NativeBridge
                         break;
                     }
 
+                case "openConversationInMain":
+                    _app.OpenConversationInMain(GetString(root, "conv_id"));
+                    break;
+
+                case "openExternalUrl":
+                    {
+                        string extUrl = GetString(root, "url");
+                        if (ShouldOpenExternally(extUrl))
+                        {
+                            OpenExternalUrl(extUrl);
+                        }
+                        break;
+                    }
+
                 case "retryBackend":
                     _ = _app.RestartBackendAndReloadAsync();
                     break;

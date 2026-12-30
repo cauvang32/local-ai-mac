@@ -609,6 +609,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func openConversationInMainWindow(convId: String) {
+        hideHud(restorePreviousApp: false)
+        showMainWindow()
+        runOnMainWebView {
+            NativeBridge.callJS(
+                self.mainWebView,
+                body: "window.openSavedConversation && window.openSavedConversation(cid);",
+                arguments: ["cid": convId]
+            )
+        }
+    }
+
+    func replacePreviousAppSelection(with text: String, completion: @escaping (Bool, String) -> Void) {
+        let targetApp = previousFrontApp
+        hideHud(restorePreviousApp: false)
+        SelectionBridge.replaceSelection(with: text, targetApp: targetApp, completion: completion)
+    }
+
     // MARK: - Actions & Native Screen Capture Flows
     private func handleGlobalHotKey(_ action: GlobalHotKeyAction) {
         switch action {
@@ -633,23 +651,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 return
             }
-            self.sendNativeNotification(title: "Local AI OCR", body: "Reading captured area…")
-            self.backend.postJSON(path: "/api/capture/headless-ocr-image", body: ["image_data_url": result.dataURL], timeout: 120) { obj in
-                let ok = (obj?["ok"] as? Bool) ?? false
-                let txt = (obj?["text"] as? String) ?? ""
-                if ok && !txt.isEmpty {
-                    self.sendNativeNotification(title: "OCR Copied (\(txt.count) chars)", body: txt)
-                } else {
-                    let err = (obj?["error"] as? String) ?? "No text detected."
-                    self.sendNativeNotification(title: "Local AI OCR Error", body: err)
+
+            // Instant on-device Apple Vision OCR (<200ms, 0 VRAM!)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ocr = VisionOCRManager.shared.recognize(dataURL: result.dataURL)
+                if ocr.ok {
+                    let combined = !ocr.text.isEmpty ? ocr.text : ocr.barcodes.joined(separator: "\n")
+                    DispatchQueue.main.async {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(combined, forType: .string)
+                        self.sendNativeNotification(
+                            title: "Instant OCR Copied (\(combined.count) chars · \(ocr.elapsedMs)ms)",
+                            body: combined
+                        )
+                    }
+                    return
+                }
+                // Fallback to LLM Vision OCR if Apple Vision detected nothing (e.g. dense math/handwriting)
+                DispatchQueue.main.async {
+                    self.sendNativeNotification(title: "Local AI OCR", body: "Reading with AI Vision…")
+                }
+                self.backend.postJSON(path: "/api/capture/headless-ocr-image", body: ["image_data_url": result.dataURL], timeout: 120) { obj in
+                    let ok = (obj?["ok"] as? Bool) ?? false
+                    let txt = (obj?["text"] as? String) ?? ""
+                    if ok && !txt.isEmpty {
+                        self.sendNativeNotification(title: "OCR Copied (\(txt.count) chars)", body: txt)
+                    } else {
+                        let err = (obj?["error"] as? String) ?? "No text detected."
+                        self.sendNativeNotification(title: "Local AI OCR Error", body: err)
+                    }
                 }
             }
         }
     }
 
     @objc func triggerWritingToolsHud() {
-        let clip = NSPasteboard.general.string(forType: .string) ?? ""
-        openHud(payload: ["mode": "writing", "text": clip])
+        // Record frontmost app before opening HUD so ⌘↩ Replace returns focus accurately
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            self.previousFrontApp = front
+        }
+        SelectionBridge.captureSelectedText { [weak self] text, canReplace, fromSelection in
+            DispatchQueue.main.async {
+                self?.openHud(payload: [
+                    "mode": "writing",
+                    "text": text,
+                    "can_replace": canReplace,
+                    "from_selection": fromSelection,
+                ])
+            }
+        }
     }
 
     @objc func triggerVisualIntelligence() {
@@ -665,6 +717,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.openHud(payload: [
                 "mode": "visual",
                 "image_data_url": result.dataURL,
+                "barcodes": result.barcodes,
                 "prompt": "Explain what is on my screen and help me with it.",
                 "auto_run": false,
             ])
@@ -685,6 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "mode": "visual",
                 "image_data_url": result.dataURL,
                 "image_label": "Screen capture",
+                "barcodes": result.barcodes,
                 "prompt": "",
                 "auto_run": false,
             ])

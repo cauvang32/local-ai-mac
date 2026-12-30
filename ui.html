@@ -252,6 +252,36 @@
   .msg.asst { align-items: flex-start; }
   .msg-asst-inner { width: 100%; }
   .msg-sources { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .tool-steps { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+  .tool-step {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px;
+    background: rgba(128, 128, 128, 0.09); border: 1px solid var(--border); color: var(--muted);
+  }
+  .tool-step.ok { color: var(--green); border-color: rgba(48, 209, 88, 0.28); }
+  .tool-step.err { color: var(--amber); border-color: rgba(255, 159, 10, 0.28); }
+  .msg-user-acts { opacity: 0; display: flex; gap: 4px; margin-top: 3px; transition: opacity 0.12s; }
+  .msg.user:hover .msg-user-acts { opacity: 1; }
+  .attach-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+  .slash-menu {
+    display: none; position: absolute; bottom: calc(100% + 6px); left: 0; right: 0;
+    max-height: 240px; overflow-y: auto; background: var(--surface-solid);
+    border: 1px solid var(--border-strong); border-radius: 14px; box-shadow: var(--shadow-lg);
+    padding: 5px; z-index: 40;
+  }
+  .slash-menu.open { display: block; }
+  .slash-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer; font-size: 12.5px;
+  }
+  .slash-item.sel, .slash-item:hover { background: var(--accent-soft); color: var(--accent); }
+  .thread-snippet { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .thread-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .rec-tag {
+    display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600; background: var(--accent-soft); color: var(--accent);
+  }
+  .composer-inner { position: relative; }
   .msg-think {
     margin-bottom: 10px; font-size: 12.5px; color: var(--muted);
     background: rgba(128, 128, 128, 0.08); border-radius: 10px; padding: 7px 11px;
@@ -445,7 +475,7 @@
         <span>Settings</span>
       </button>
     </div>
-    <input class="side-search" id="threadFilter" placeholder="Search chats" oninput="renderThreads()">
+    <input class="side-search" id="threadFilter" placeholder="Search chats &amp; messages" oninput="onThreadFilterInput()">
     <div class="thread-list" id="threadList"></div>
 
     <div class="side-status" onclick="switchTab('settings')" title="Open Engine Settings">
@@ -482,19 +512,23 @@
 
       <div class="composer-wrap">
         <div class="composer-inner">
-          <span class="chip" id="askImgChip" style="display:none">
-            <span id="askImgName">image.png</span>
-            <span style="cursor:pointer;font-weight:700" onclick="clearAskImage()">×</span>
-          </span>
+          <div class="slash-menu" id="slashMenu"></div>
+          <div class="attach-bar" id="attachBar">
+            <span class="chip" id="askImgChip" style="display:none">
+              <span id="askImgName">image.png</span>
+              <span style="cursor:pointer;font-weight:700" onclick="clearAskImage()">×</span>
+            </span>
+          </div>
           <div class="composer">
-            <input type="file" id="askFileInput" accept="image/*" hidden>
-            <button class="btn icon" onclick="document.getElementById('askFileInput').click()" title="Attach image">
+            <input type="file" id="askFileInput" accept="image/*,.pdf,.docx,.rtf,.txt,.md,.csv,.json,.py,.js,.ts,.swift,.rs,.c,.h,.cpp,.go,.sh,.yml,.yaml,.toml" multiple hidden>
+            <button class="btn icon" onclick="document.getElementById('askFileInput').click()" title="Attach image, PDF, doc, or code">
               <svg class="ico" viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             </button>
             <button class="btn icon" id="askMicBtn" onclick="toggleVoiceMic()" title="Voice dictation">
               <svg class="ico" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
             </button>
-            <textarea id="askInput" rows="1" placeholder="Message…"></textarea>
+            <textarea id="askInput" rows="1" placeholder="Message… (type / for templates, or ask Calendar / Notes / Weather)"></textarea>
+            <button class="toggle-pill on" id="toolsPill" onclick="toggleUseTools()" title="Let Local AI check Weather, Apple Calendar, Reminders, Notes, Mail, Safari, Contacts & My Files">Mac Tools</button>
             <button class="toggle-pill" id="filesPill" style="display:none" onclick="toggleUseDocs()" title="Include relevant excerpts from My Files">My Files</button>
             <button class="toggle-pill" id="thinkPill" onclick="toggleThink()" title="Show step-by-step reasoning">Reason</button>
             <button class="btn icon danger" id="askStopBtn" style="display:none" onclick="stopStream()" title="Stop">
@@ -542,6 +576,7 @@
 
           <div class="ocr-col">
             <div class="bar-row">
+              <button class="preset-pill" id="scanVisionBtn" style="background:var(--accent-soft);color:var(--accent);border-color:transparent" onclick="runScanVisionInstant()">Instant Text (0.2s)</button>
               <button class="preset-pill" onclick="runOcrPreset('Extract Text')">Extract Text</button>
               <button class="preset-pill" onclick="runOcrPreset('Code')">Code</button>
               <button class="preset-pill" onclick="runOcrPreset('Table')">Table</button>
@@ -615,6 +650,41 @@
                 <button class="btn pill" onclick="openNativeSettings('notifications')">Open Settings</button>
               </div>
             </div>
+            <div class="kv-row" id="permAxRow">
+              <div>
+                <div><b>Accessibility (Writing Tools Replace ⌘↩)</b></div>
+                <div class="muted">Lets ⌘⇧⌥W auto-read selected text and replace it directly in Notes, Mail, Safari, or VS Code.</div>
+              </div>
+              <div class="bar-row">
+                <span class="perm-badge" id="permAxBadge">Checking…</span>
+                <button class="btn pill" onclick="requestNativePerm('accessibility')">Grant</button>
+                <button class="btn pill" onclick="openNativeSettings('accessibility')">Open Settings</button>
+              </div>
+            </div>
+            <div class="kv-row" id="permAppsRow">
+              <div>
+                <div><b>Apple Calendar, Reminders &amp; Contacts</b></div>
+                <div class="muted">Requested automatically the first time you ask Local AI about your schedule, tasks, or contacts.</div>
+              </div>
+              <div class="bar-row">
+                <span class="perm-badge" id="permCalBadge">Cal: …</span>
+                <span class="perm-badge" id="permRemBadge">Rem: …</span>
+                <span class="perm-badge" id="permContactsBadge">Contacts: …</span>
+                <button class="btn pill" onclick="openNativeSettings('calendar')">Open Settings</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Native Mac Apps & Assistant Tools -->
+          <div class="card" id="macToolsCard">
+            <div class="card-hdr">
+              <div>
+                <div class="card-title" id="macToolsTitle">Mac Apps &amp; Assistant Tools</div>
+                <div class="muted" id="macToolsDesc">Allow Local AI to continuously check Weather, Apple Calendar, Reminders, Notes, Mail, Safari, Contacts, and Finder as you chat.</div>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="macToolsMasterChk" checked onchange="saveToolsConfig()"><span class="mac-slider"></span><span>Enabled</span></label>
+            </div>
+            <div id="toolGroupRows"></div>
           </div>
 
           <!-- On-Device Engine -->
@@ -629,11 +699,11 @@
 
             <div id="catalogRows"></div>
 
-            <!-- Windows One-Click llama-server.exe Runtime Installer -->
+            <!-- One-Click llama-server Runtime Installer (macOS & Windows) -->
             <div class="kv-row" id="llamaInstallRow" style="display:none">
               <div>
                 <div><b>Install llama-server Runtime</b></div>
-                <div class="muted" id="llamaInstallDesc">Download official llama.cpp for Windows so downloaded GGUF models run locally with GPU acceleration.</div>
+                <div class="muted" id="llamaInstallDesc">Download official llama.cpp so downloaded GGUF models run locally with GPU acceleration.</div>
               </div>
               <div class="bar-row">
                 <select class="sel" id="llamaFlavorSel">
@@ -670,6 +740,8 @@
                   <option value="auto">Automatic</option>
                   <option value="llama-server">llama-server (:8080)</option>
                   <option value="ollama">Ollama (:11434)</option>
+                  <option value="lmstudio">LM Studio (:1234)</option>
+                  <option value="mlx">MLX Server (:8081)</option>
                 </select>
                 <select class="sel" id="ggufSelect" style="max-width:220px"></select>
                 <label class="mac-switch"><input type="checkbox" id="cpuOnlyCheck"><span class="mac-slider"></span><span>CPU Only</span></label>
@@ -872,6 +944,7 @@
 
 <!-- THREAD CONTEXT MENU -->
 <div class="ctx-menu" id="threadCtxMenu">
+  <button class="ctx-item" id="ctxPinBtn">Pin to Top</button>
   <button class="ctx-item" id="ctxRenameBtn">Rename…</button>
   <button class="ctx-item" id="ctxExportBtn">Export as Markdown…</button>
   <button class="ctx-item danger" id="ctxDeleteBtn">Delete</button>
@@ -894,6 +967,12 @@ if (IS_WINDOWS) {
   document.body.classList.add("platform-windows");
   document.getElementById("paletteTopBtn").textContent = "Ctrl+K";
   document.getElementById("paletteTopBtn").title = "Commands (Ctrl+K)";
+  document.getElementById("toolsPill").textContent = "Tools";
+  document.getElementById("scanVisionBtn").style.display = "none";
+  document.getElementById("permAxRow").style.display = "none";
+  document.getElementById("permAppsRow").style.display = "none";
+  document.getElementById("macToolsTitle").textContent = "Assistant Tools";
+  document.getElementById("macToolsDesc").textContent = "Allow Local AI to check live Weather, current date/time, and search your indexed files.";
   document.getElementById("permCardTitle").textContent = "Windows Privacy & Permissions";
   document.getElementById("permCardDesc").textContent = "Native Windows Capture, Microphone, Speech, and Toast Notifications status.";
   document.getElementById("permScreenTitle").innerHTML = "<b>Screen &amp; Window Capture</b>";
@@ -975,11 +1054,16 @@ let lastAnswerText = "";
 let defaultCloudId = "";
 let providerPresets = {};
 let useDocsEnabled = false;
+let useToolsEnabled = true;
 let hasIndexedFiles = false;
 let thinkEnabled = false;
 let voiceRecording = false;
 let voicePrefix = "";
 let askImageDataUrl = "";
+let askFileAttachments = [];
+let promptTemplates = [];
+let slashSelIdx = 0;
+let searchThreadsTimer = null;
 let ocrImageDataUrl = "";
 let ocrPdfDataUrl = "";
 let ocrPdfPage = 1;
@@ -1021,6 +1105,11 @@ function toggleSidebar() {
 function toggleUseDocs() {
   useDocsEnabled = !useDocsEnabled;
   document.getElementById("filesPill").classList.toggle("on", useDocsEnabled);
+}
+
+function toggleUseTools() {
+  useToolsEnabled = !useToolsEnabled;
+  document.getElementById("toolsPill").classList.toggle("on", useToolsEnabled);
 }
 
 function toggleThink() {
@@ -1232,26 +1321,27 @@ async function streamSSE(payload, onEvent) {
 
 /* Welcome & Conversations */
 function renderWelcome() {
+  const isWin = IS_WINDOWS;
   document.getElementById("transcript").innerHTML = `
     <div class="welcome">
       <h1>How can I help?</h1>
-      <p>Private on-device intelligence, with optional cloud models when you need them.</p>
+      <p>${isWin ? "Private on-device intelligence, with optional cloud models when you need them." : "Private macOS assistant connected to your Calendar, Notes, Reminders, Weather, Files, and Screen."}</p>
       <div class="starter-grid">
-        <div class="starter" onclick="useStarter('Help me rewrite this so it sounds clear and natural:\\n')">
-          <b>Write or polish</b>
-          <span>Draft emails, proofread, or adjust tone</span>
+        <div class="starter" onclick="useStarter(${isWin ? "'Check the current weather and 3-day forecast for my location.'" : "'Check my Apple Calendar for today and tomorrow, my incomplete Reminders, and the local weather — give me a crisp daily briefing.'"}, true)">
+          <b>${isWin ? "Check weather" : "Daily briefing"}</b>
+          <span>${isWin ? "Live local weather & 3-day forecast" : "Calendar events, Reminders & local weather"}</span>
         </div>
-        <div class="starter" onclick="useStarter('Summarize the key takeaways from the following:\\n')">
-          <b>Summarize</b>
-          <span>Condense notes, articles, or documents</span>
+        <div class="starter" onclick="useStarter(${isWin ? "'Help me rewrite this so it sounds clear and natural:\\n'" : "'Read my active browser tab and summarize the key takeaways.'"}, ${!isWin})">
+          <b>${isWin ? "Write or polish" : "Summarize active tab"}</b>
+          <span>${isWin ? "Draft emails, proofread, or adjust tone" : "Read Safari or Chrome and condense key points"}</span>
         </div>
-        <div class="starter" onclick="useStarter('Explain this clearly step by step:\\n')">
-          <b>Explain or debug</b>
-          <span>Break down concepts, math, or code</span>
+        <div class="starter" onclick="useStarter('Search my Apple Notes for: ', false)">
+          <b>${isWin ? "Explain or debug" : "Search Apple Notes"}</b>
+          <span>${isWin ? "Break down concepts, math, or code" : "Find notes, save summaries, or add Reminders"}</span>
         </div>
         <div class="starter" onclick="window.quickScreenOcr()">
           <b>Scan screen</b>
-          <span>Extract text, tables, or formulas from any window</span>
+          <span>Instant Apple Vision OCR (0.2s) or AI tables, code &amp; math</span>
         </div>
       </div>
     </div>`;
@@ -1262,12 +1352,19 @@ function scrollChatBottom() {
   sc.scrollTop = sc.scrollHeight;
 }
 
-async function loadConversations() {
+async function loadConversations(searchQ = null) {
   try {
-    const r = await fetch("/api/conversations").then(x => x.json());
+    const q = searchQ !== null ? searchQ : document.getElementById("threadFilter").value.trim();
+    const url = q ? ("/api/conversations?q=" + encodeURIComponent(q)) : "/api/conversations";
+    const r = await fetch(url).then(x => x.json());
     conversations = r.conversations || [];
     renderThreads();
   } catch {}
+}
+
+function onThreadFilterInput() {
+  clearTimeout(searchThreadsTimer);
+  searchThreadsTimer = setTimeout(() => loadConversations(), 180);
 }
 
 async function exportConversationById(cid, title) {
@@ -1308,29 +1405,40 @@ function openThreadCtxMenu(e, conv) {
   e.preventDefault();
   e.stopPropagation();
   ctxTargetConv = conv;
+  document.getElementById("ctxPinBtn").textContent = conv.pinned ? "Unpin" : "Pin to Top";
   const menu = document.getElementById("threadCtxMenu");
   menu.style.left = Math.min(window.innerWidth - 180, e.clientX) + "px";
-  menu.style.top = Math.min(window.innerHeight - 120, e.clientY) + "px";
+  menu.style.top = Math.min(window.innerHeight - 150, e.clientY) + "px";
   menu.classList.add("open");
 }
 
+async function togglePinConversation(c) {
+  await fetch(`/api/conversations/${c.id}`, {
+    method: "PATCH", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({pinned: !c.pinned})
+  });
+  toast(c.pinned ? "Unpinned" : "Pinned to top");
+  loadConversations();
+}
+
+document.getElementById("ctxPinBtn").onclick = () => { const c = ctxTargetConv; closeCtxMenu(); if (c) togglePinConversation(c); };
 document.getElementById("ctxRenameBtn").onclick = () => { const c = ctxTargetConv; closeCtxMenu(); if (c) renameConversationPrompt(c); };
 document.getElementById("ctxExportBtn").onclick = () => { const c = ctxTargetConv; closeCtxMenu(); if (c) exportConversationById(c.id, c.title); };
 document.getElementById("ctxDeleteBtn").onclick = () => { const c = ctxTargetConv; closeCtxMenu(); if (c) deleteConversationById(c.id); };
 document.addEventListener("click", closeCtxMenu);
 
 function renderThreads() {
-  const q = document.getElementById("threadFilter").value.trim().toLowerCase();
   const list = document.getElementById("threadList");
   list.innerHTML = "";
   for (const c of conversations) {
-    if (q && !c.title.toLowerCase().includes(q)) continue;
     const row = document.createElement("div");
     row.className = "thread-row" + (c.id === currentConvId ? " active" : "");
     row.onclick = () => openConversation(c.id);
     row.ondblclick = e => { e.stopPropagation(); renameConversationPrompt(c); };
     row.oncontextmenu = e => openThreadCtxMenu(e, c);
-    row.innerHTML = `<span class="thread-title">${escapeHtml(c.title)}</span>`;
+    const pinMark = c.pinned ? '<span style="color:var(--accent);margin-right:4px">★</span>' : "";
+    const snip = c.snippet ? `<span class="thread-snippet">${escapeHtml(c.snippet)}</span>` : "";
+    row.innerHTML = `<div class="thread-col"><span class="thread-title">${pinMark}${escapeHtml(c.title)}</span>${snip}</div>`;
 
     const ren = document.createElement("button");
     ren.className = "thread-act"; ren.title = "Rename";
@@ -1354,17 +1462,65 @@ function renderThreads() {
   }
 }
 
+function speakStashed(id) {
+  const txt = codeStore.get(id);
+  if (!txt) return;
+  const cfg = (statusData && statusData.settings) || {};
+  postNative({action: "speakText", text: txt, language: cfg.voice_language || ""});
+  toast("Reading aloud…");
+}
+
 function makeAsstFoot(content, stats) {
   const cid = stashCopyText(content || "");
+  const speakBtn = (!IS_WINDOWS && window.__LOCALAI_NATIVE__)
+    ? `<button class="btn ghost" style="font-size:11.5px" onclick="speakStashed('${cid}')">Speak</button>`
+    : "";
   const cloudBtn = defaultCloudId
     ? `<button class="btn ghost" style="font-size:11.5px" onclick="retryLastWithCloud()">Retry in Cloud</button>`
     : "";
   const st = stats && stats.elapsed_s ? `${stats.elapsed_s}s · ${escapeHtml(stats.backend || "")}` : "";
   return `<div class="msg-foot">
     <button class="btn ghost" style="font-size:11.5px" onclick="copyStashed('${cid}','Copied')">Copy</button>
+    ${speakBtn}
+    <button class="btn ghost" style="font-size:11.5px" onclick="regenerateLast()">Regenerate</button>
     ${cloudBtn}
     <span class="msg-stats">${st}</span>
   </div>`;
+}
+
+async function editUserMessage(msgIdx) {
+  if (activeAbort || msgIdx < 0 || msgIdx >= chatHistory.length) return;
+  const target = chatHistory[msgIdx];
+  if (!target || target.role !== "user") return;
+  if (currentConvId) {
+    await fetch(`/api/conversations/${currentConvId}/truncate`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({keep_count: msgIdx})
+    });
+    await openConversation(currentConvId);
+  } else {
+    chatHistory = chatHistory.slice(0, msgIdx);
+  }
+  const inp = document.getElementById("askInput");
+  inp.value = target.content;
+  autoResizeInput();
+  inp.focus();
+}
+
+async function regenerateLast() {
+  if (activeAbort || !lastPromptText) return;
+  let lastUserIdx = -1;
+  for (let i = chatHistory.length - 1; i >= 0; i--) {
+    if (chatHistory[i].role === "user") { lastUserIdx = i; break; }
+  }
+  if (lastUserIdx >= 0 && currentConvId) {
+    await fetch(`/api/conversations/${currentConvId}/truncate`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({keep_count: lastUserIdx})
+    });
+    await openConversation(currentConvId);
+  }
+  sendAsk(lastPromptText);
 }
 
 async function openConversation(cid) {
@@ -1374,13 +1530,14 @@ async function openConversation(cid) {
   chatHistory = [];
   const t = document.getElementById("transcript");
   t.innerHTML = "";
-  for (const m of conv.messages || []) {
+  const msgs = conv.messages || [];
+  msgs.forEach((m, idx) => {
     chatHistory.push({role: m.role, content: m.content});
     const div = document.createElement("div");
     if (m.role === "user") {
       lastPromptText = m.content;
       div.className = "msg user";
-      div.innerHTML = `<div class="msg-bubble">${escapeHtml(m.content)}</div>`;
+      div.innerHTML = `<div class="msg-bubble">${escapeHtml(m.content)}</div><div class="msg-user-acts"><button class="btn ghost" style="font-size:11px;padding:2px 7px" onclick="editUserMessage(${idx})">Edit</button></div>`;
     } else {
       lastAnswerText = m.content;
       div.className = "msg asst";
@@ -1391,11 +1548,16 @@ async function openConversation(cid) {
       div.innerHTML = `<div class="msg-asst-inner">${src}${thk}<div class="md-body">${renderMarkdown(m.content)}</div>${makeAsstFoot(m.content, m.stats)}</div>`;
     }
     t.appendChild(div);
-  }
+  });
   scrollChatBottom();
   switchTab("chat");
   renderThreads();
 }
+
+window.openSavedConversation = async function(cid) {
+  await loadConversations("");
+  if (cid) await openConversation(cid);
+};
 
 function newChat() {
   stopStream();
@@ -1404,6 +1566,7 @@ function newChat() {
   lastAnswerText = "";
   lastPromptText = "";
   clearAskImage();
+  clearAskAttachments();
   renderWelcome();
   renderThreads();
   switchTab("chat");
@@ -1415,16 +1578,61 @@ function exportCurrentChat() {
   exportConversationById(currentConvId, cur ? cur.title : "chat");
 }
 
-function useStarter(prompt) {
+function useStarter(prompt, autoSend = false) {
   const inp = document.getElementById("askInput");
   inp.value = prompt;
   autoResizeInput();
   inp.focus();
+  if (autoSend) sendAsk();
 }
 
 function clearAskImage() {
   askImageDataUrl = "";
   document.getElementById("askImgChip").style.display = "none";
+}
+
+function clearAskAttachments() {
+  askFileAttachments = [];
+  renderAttachmentChips();
+}
+
+function removeAttachment(idx) {
+  askFileAttachments.splice(idx, 1);
+  renderAttachmentChips();
+}
+
+function renderAttachmentChips() {
+  const bar = document.getElementById("attachBar");
+  bar.querySelectorAll(".file-att-chip").forEach(el => el.remove());
+  askFileAttachments.forEach((att, idx) => {
+    const chip = document.createElement("span");
+    chip.className = "chip file-att-chip";
+    chip.innerHTML = `<span>${escapeHtml(att.name)} (${Math.max(1, Math.round(att.text.length / 1000))}k)</span><span style="cursor:pointer;font-weight:700" onclick="removeAttachment(${idx})">×</span>`;
+    bar.appendChild(chip);
+  });
+}
+
+async function attachDocumentFile(file) {
+  if (file.type && file.type.startsWith("image/")) {
+    askImageDataUrl = await fileToDataUrl(file);
+    document.getElementById("askImgName").textContent = file.name || "image.png";
+    document.getElementById("askImgChip").style.display = "inline-flex";
+    return;
+  }
+  const reader = new FileReader();
+  const dataUrl = await new Promise((res, rej) => { reader.onload = () => res(reader.result); reader.onerror = rej; reader.readAsDataURL(file); });
+  toast(`Reading ${file.name}…`);
+  const r = await fetch("/api/attachments/extract", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({filename: file.name, data_url: dataUrl})
+  }).then(x => x.json());
+  if (r && r.ok && r.text) {
+    askFileAttachments.push({name: r.filename || file.name, text: r.text});
+    renderAttachmentChips();
+    toast(`Attached ${file.name}`);
+  } else {
+    toast((r && r.error) || `Could not read ${file.name}`);
+  }
 }
 
 function autoResizeInput() {
@@ -1435,33 +1643,41 @@ function autoResizeInput() {
 
 async function sendAsk(overridePrompt = null, forceProviderId = null) {
   if (activeAbort) return;
+  hideSlashMenu();
   const inp = document.getElementById("askInput");
   const prompt = overridePrompt !== null ? overridePrompt.trim() : inp.value.trim();
-  if (!prompt && !askImageDataUrl) return;
+  if (!prompt && !askImageDataUrl && !askFileAttachments.length) return;
 
   const t = document.getElementById("transcript");
   if (t.querySelector(".welcome")) t.innerHTML = "";
-  const userText = prompt || "Describe and explain this image.";
+  const userText = prompt || (askImageDataUrl ? "Describe and explain this image." : "Summarize and analyze the attached file(s).");
   lastPromptText = userText;
   if (overridePrompt === null) {
     inp.value = "";
     autoResizeInput();
   }
   const imgUrl = askImageDataUrl;
+  const attachedDocs = askFileAttachments.slice();
   clearAskImage();
+  clearAskAttachments();
 
   const chosenProvider = forceProviderId !== null ? forceProviderId : document.getElementById("engineSelect").value;
+  const userIdx = chatHistory.length;
+  const attNotes = [];
+  if (imgUrl) attNotes.push("Image attached");
+  for (const d of attachedDocs) attNotes.push(d.name);
   const uDiv = document.createElement("div");
   uDiv.className = "msg user";
-  uDiv.innerHTML = `<div class="msg-bubble">${escapeHtml(userText)}</div>${imgUrl ? '<div class="msg-attach-note">Image attached</div>' : ""}`;
+  uDiv.innerHTML = `<div class="msg-bubble">${escapeHtml(userText)}</div>${attNotes.length ? `<div class="msg-attach-note">${escapeHtml(attNotes.join(" · "))}</div>` : ""}<div class="msg-user-acts"><button class="btn ghost" style="font-size:11px;padding:2px 7px" onclick="editUserMessage(${userIdx})">Edit</button></div>`;
   t.appendChild(uDiv);
 
   const aDiv = document.createElement("div");
   aDiv.className = "msg asst";
-  aDiv.innerHTML = `<div class="msg-asst-inner"><div class="msg-sources"></div><details class="msg-think" style="display:none"><summary>Reasoning</summary><pre></pre></details><div class="md-body"><span class="muted">Thinking…</span></div><div class="msg-foot-slot"></div></div>`;
+  aDiv.innerHTML = `<div class="msg-asst-inner"><div class="tool-steps"></div><div class="msg-sources"></div><details class="msg-think" style="display:none"><summary>Reasoning</summary><pre></pre></details><div class="md-body"><span class="muted">Thinking…</span></div><div class="msg-foot-slot"></div></div>`;
   t.appendChild(aDiv);
   scrollChatBottom();
 
+  const toolStepsEl = aDiv.querySelector(".tool-steps");
   const srcEl = aDiv.querySelector(".msg-sources");
   const thinkBox = aDiv.querySelector(".msg-think");
   const thinkPre = thinkBox.querySelector("pre");
@@ -1473,7 +1689,9 @@ async function sendAsk(overridePrompt = null, forceProviderId = null) {
     prompt: userText,
     history: chatHistory.slice(-8),
     image_data_url: imgUrl,
+    attachments: attachedDocs,
     use_docs: useDocsEnabled && hasIndexedFiles,
+    use_tools: useToolsEnabled,
     think: thinkEnabled,
     backend: document.getElementById("backendSelect").value,
     provider_id: chosenProvider || "",
@@ -1484,6 +1702,20 @@ async function sendAsk(overridePrompt = null, forceProviderId = null) {
   }, (ev, data) => {
     if (ev === "meta" && data.conv_id) {
       currentConvId = data.conv_id;
+    } else if (ev === "tool_start") {
+      const pill = document.createElement("span");
+      pill.className = "tool-step";
+      pill.dataset.tool = data.name || "";
+      pill.textContent = "● " + (data.label || data.name || "Tool");
+      toolStepsEl.appendChild(pill);
+    } else if (ev === "tool_result") {
+      const pills = [...toolStepsEl.querySelectorAll(`.tool-step[data-tool="${CSS.escape(data.name || "")}"]`)];
+      const target = pills.reverse().find(p => !p.dataset.done);
+      if (target) {
+        target.dataset.done = "1";
+        target.className = "tool-step " + (data.ok ? "ok" : "err");
+        target.textContent = (data.ok ? "✓ " : "! ") + (data.summary || data.name || "Done");
+      }
     } else if (ev === "sources" && Array.isArray(data)) {
       srcEl.textContent = "From your files: " + data.map(s => `${s.file_path.split(/[/\\]/).pop()}:${s.start_line}-${s.end_line}`).join(", ");
     } else if (ev === "thinking") {
@@ -1614,6 +1846,24 @@ async function pasteMacClipboard() {
 }
 
 function runOcrPreset(name) { runOcr(OCR_PRESETS[name] || OCR_PRESETS["Extract Text"]); }
+async function runScanVisionInstant() {
+  if (!ocrImageDataUrl) { toast("Capture, paste, or open an image first"); return; }
+  const out = document.getElementById("ocrOutput");
+  out.value = "";
+  const r = window.__LOCALAI_NATIVE__
+    ? await callNative("visionOcr", {image_data_url: ocrImageDataUrl})
+    : await fetch("/api/vision-ocr", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({image_data_url: ocrImageDataUrl})
+      }).then(x => x.json());
+  if (r && r.ok) {
+    out.value = r.text || (r.barcodes || []).join("\n");
+    if (ocrFormattedMode) document.getElementById("ocrFormattedBody").innerHTML = renderMarkdown(out.value);
+    document.getElementById("ocrStatsLabel").textContent = `${r.elapsed_ms || 0}ms · Apple Vision (0 VRAM)`;
+  } else {
+    toast((r && r.error) || "No text detected");
+  }
+}
 function runOcrCustom() {
   runOcr(document.getElementById("ocrCustomPrompt").value.trim() || OCR_PRESETS["Extract Text"]);
 }
@@ -1689,12 +1939,49 @@ async function refreshPermissions() {
   renderPermBadge(document.getElementById("permMicBadge"), p.microphone, "Mic");
   renderPermBadge(document.getElementById("permSpeechBadge"), p.speech, "Speech");
   renderPermBadge(document.getElementById("permNotifBadge"), p.notifications);
+  if (!IS_WINDOWS) {
+    if (p.accessibility) renderPermBadge(document.getElementById("permAxBadge"), p.accessibility);
+    if (p.calendar) renderPermBadge(document.getElementById("permCalBadge"), p.calendar, "Cal");
+    if (p.reminders) renderPermBadge(document.getElementById("permRemBadge"), p.reminders, "Rem");
+    if (p.contacts) renderPermBadge(document.getElementById("permContactsBadge"), p.contacts, "Contacts");
+  }
   if (typeof p.launch_at_login === "boolean") {
     document.getElementById("launchLoginChk").checked = p.launch_at_login;
   }
   if (typeof p.explorer_context_menu === "boolean") {
     document.getElementById("explorerMenuChk").checked = p.explorer_context_menu;
   }
+}
+
+async function requestNativePerm(kind) {
+  if (!window.__LOCALAI_NATIVE__) return;
+  await callNative("requestPermission", {kind});
+  setTimeout(refreshPermissions, 500);
+}
+
+async function saveToolsConfig() {
+  const master = document.getElementById("macToolsMasterChk").checked;
+  const enabled_tools = {};
+  document.querySelectorAll(".tool-grp-chk").forEach(el => {
+    enabled_tools[el.dataset.gid] = el.checked;
+  });
+  useToolsEnabled = master;
+  document.getElementById("toolsPill").classList.toggle("on", useToolsEnabled);
+  await fetch("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({mac_tools_enabled: master, enabled_tools})
+  });
+  toast("Assistant tools updated");
+}
+
+async function testMacTool(toolName) {
+  toast(`Testing ${toolName}…`);
+  const r = await fetch("/api/tools/run", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({name: toolName, arguments: {}})
+  }).then(x => x.json());
+  toast(r.ok ? (r.summary || "OK") : (r.error || "Failed"));
+  if (window.__LOCALAI_NATIVE__) refreshPermissions();
 }
 
 function openNativeSettings(pane) {
@@ -1719,7 +2006,7 @@ async function cancelDownload() {
 
 let llamaInstallTimer = null;
 async function installLlamaRuntime() {
-  const flavor = document.getElementById("llamaFlavorSel").value || "vulkan";
+  const flavor = IS_WINDOWS ? (document.getElementById("llamaFlavorSel").value || "vulkan") : "auto";
   const r = await fetch("/api/runtime/install-llama", {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify({flavor})
@@ -1884,18 +2171,29 @@ async function refreshStatus() {
     }
 
     const hw = st.hardware || {};
+    const ramStr = hw.ram_gb ? ` · ${hw.ram_gb} GB RAM` : "";
+    const extraEngines = [];
+    if (st.lmstudio_running) extraEngines.push("LM Studio");
+    if (st.mlx_running) extraEngines.push("MLX");
+    const extraStr = extraEngines.length ? ` · Detected: ${extraEngines.join(", ")}` : "";
     document.getElementById("gpuSummaryLine").textContent =
-      `${hw.gpu_name || (IS_WINDOWS ? "Windows Hardware" : "Apple / Local Hardware")}${hw.metal ? " · " + hw.metal : ""}`;
+      `${hw.gpu_name || (IS_WINDOWS ? "Windows Hardware" : "Apple / Local Hardware")}${hw.metal ? " · " + hw.metal : ""}${ramStr}${extraStr}`;
 
     const isWinBackend = IS_WINDOWS || hw.os === "windows";
     const llamaRow = document.getElementById("llamaInstallRow");
-    if (isWinBackend && !st.llama_bin) {
+    if (!st.llama_bin && (isWinBackend || hw.os === "macos")) {
       llamaRow.style.display = "flex";
       const flSel = document.getElementById("llamaFlavorSel");
-      if (!flSel.dataset.autoSet && hw.recommended_backend) {
-        if (hw.recommended_backend === "cpu") flSel.value = "cpu";
-        else flSel.value = "vulkan";
-        flSel.dataset.autoSet = "1";
+      if (isWinBackend) {
+        flSel.style.display = "inline-block";
+        if (!flSel.dataset.autoSet && hw.recommended_backend) {
+          flSel.value = hw.recommended_backend === "cpu" ? "cpu" : "vulkan";
+          flSel.dataset.autoSet = "1";
+        }
+      } else {
+        flSel.style.display = "none";
+        document.getElementById("llamaInstallDesc").textContent =
+          `Download official llama.cpp for macOS (${hw.is_apple_silicon ? "Apple Silicon Metal" : "Intel x64"}) directly into Local AI—no Homebrew needed.`;
       }
     } else {
       llamaRow.style.display = "none";
@@ -1909,7 +2207,8 @@ async function refreshStatus() {
     for (const m of st.model_catalog || []) {
       const row = document.createElement("div");
       row.className = "kv-row";
-      row.innerHTML = `<div><b>${escapeHtml(m.name)}</b> <span class="muted">(${escapeHtml(m.size_label)})</span><div class="muted">${escapeHtml(m.description)}</div></div>`;
+      const recBadge = m.recommendation ? `<span class="rec-tag">${escapeHtml(m.recommendation)}</span>` : "";
+      row.innerHTML = `<div><b>${escapeHtml(m.name)}</b> <span class="muted">(${escapeHtml(m.size_label)})</span>${recBadge}<div class="muted">${escapeHtml(m.description)}</div></div>`;
       const btn = document.createElement("button");
       btn.className = m.installed ? "btn pill" : "btn primary pill";
       btn.textContent = m.installed ? "Installed" : "Download";
@@ -1919,6 +2218,37 @@ async function refreshStatus() {
       catEl.appendChild(row);
     }
     if (st.download_status && st.download_status.status === "downloading") pollDownload();
+
+    // Sync Mac Apps & Assistant Tools toggles + Prompt Templates
+    promptTemplates = Array.isArray(cfg.prompt_templates) ? cfg.prompt_templates : [];
+    if (!document.getElementById("toolsPill").dataset.init) {
+      useToolsEnabled = cfg.mac_tools_enabled !== false;
+      document.getElementById("toolsPill").classList.toggle("on", useToolsEnabled);
+      document.getElementById("toolsPill").dataset.init = "1";
+    }
+    document.getElementById("macToolsMasterChk").checked = cfg.mac_tools_enabled !== false;
+    const tRows = document.getElementById("toolGroupRows");
+    const enabledMap = cfg.enabled_tools || {};
+    const testCmdMap = {
+      weather: "get_weather", calendar: "get_calendar_events", reminders: "get_reminders",
+      notes: "search_notes", browser: "get_active_browser_tab", system: "get_system_status"
+    };
+    const groups = (st.tool_groups || []).filter(g => !IS_WINDOWS || g.id === "weather" || g.id === "files");
+    if (tRows && !tRows.dataset.rendered) {
+      tRows.innerHTML = "";
+      for (const g of groups) {
+        const row = document.createElement("div");
+        row.className = "kv-row";
+        const checked = enabledMap[g.id] !== false ? "checked" : "";
+        const testBtn = testCmdMap[g.id]
+          ? `<button class="btn ghost" style="font-size:11.5px" onclick="testMacTool('${testCmdMap[g.id]}')">Test</button>`
+          : "";
+        row.innerHTML = `<div><div><b>${escapeHtml(g.name)}</b></div><div class="muted">${escapeHtml(g.description)}</div></div>` +
+          `<div class="bar-row">${testBtn}<label class="mac-switch"><input type="checkbox" class="tool-grp-chk" data-gid="${escapeHtml(g.id)}" ${checked} onchange="saveToolsConfig()"><span class="mac-slider"></span></label></div>`;
+        tRows.appendChild(row);
+      }
+      tRows.dataset.rendered = "1";
+    }
 
     const ggufSel = document.getElementById("ggufSelect");
     const prevG = ggufSel.value || cfg.default_gguf_path || "";
@@ -2332,22 +2662,70 @@ window.exportCurrentChat = exportCurrentChat;
 window.toast = toast;
 onCloudPresetChange();
 
-/* Input, Drag-Drop & Shortcuts */
+/* Slash Prompt Templates & Input */
+function hideSlashMenu() {
+  document.getElementById("slashMenu").classList.remove("open");
+}
+
+function updateSlashMenu() {
+  const val = askInputEl.value;
+  const menu = document.getElementById("slashMenu");
+  if (!val.startsWith("/") || val.includes("\n") || val.includes(" ")) {
+    hideSlashMenu();
+    return;
+  }
+  const q = val.toLowerCase();
+  const matches = promptTemplates.filter(t =>
+    (t.cmd || "").toLowerCase().startsWith(q) || (t.label || "").toLowerCase().includes(q.slice(1))
+  );
+  if (!matches.length) { hideSlashMenu(); return; }
+  slashSelIdx = Math.max(0, Math.min(slashSelIdx, matches.length - 1));
+  menu.innerHTML = "";
+  matches.forEach((tpl, i) => {
+    const el = document.createElement("div");
+    el.className = "slash-item" + (i === slashSelIdx ? " sel" : "");
+    el.innerHTML = `<span><b>${escapeHtml(tpl.cmd)}</b> · ${escapeHtml(tpl.label)}</span><span class="muted">Insert</span>`;
+    el.onmousedown = e => { e.preventDefault(); applySlashTemplate(tpl); };
+    menu.appendChild(el);
+  });
+  menu.classList.add("open");
+}
+
+function applySlashTemplate(tpl) {
+  hideSlashMenu();
+  askInputEl.value = tpl.prompt || "";
+  autoResizeInput();
+  askInputEl.focus();
+  if (tpl.cmd === "/agenda" || tpl.cmd === "/weather" || tpl.cmd === "/page") {
+    sendAsk();
+  }
+}
+
 const askInputEl = document.getElementById("askInput");
-askInputEl.addEventListener("input", autoResizeInput);
+askInputEl.addEventListener("input", () => { autoResizeInput(); updateSlashMenu(); });
 askInputEl.addEventListener("keydown", e => {
+  const menu = document.getElementById("slashMenu");
+  if (menu.classList.contains("open")) {
+    const q = askInputEl.value.toLowerCase();
+    const matches = promptTemplates.filter(t =>
+      (t.cmd || "").toLowerCase().startsWith(q) || (t.label || "").toLowerCase().includes(q.slice(1))
+    );
+    if (e.key === "ArrowDown") { e.preventDefault(); slashSelIdx = Math.min(matches.length - 1, slashSelIdx + 1); updateSlashMenu(); return; }
+    if (e.key === "ArrowUp") { e.preventDefault(); slashSelIdx = Math.max(0, slashSelIdx - 1); updateSlashMenu(); return; }
+    if ((e.key === "Enter" || e.key === "Tab") && matches[slashSelIdx]) { e.preventDefault(); applySlashTemplate(matches[slashSelIdx]); return; }
+    if (e.key === "Escape") { e.preventDefault(); hideSlashMenu(); return; }
+  }
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendAsk(); }
 });
 document.getElementById("ocrCustomPrompt").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); runOcrCustom(); }
 });
 document.getElementById("askFileInput").addEventListener("change", async e => {
-  const f = e.target.files[0];
+  const files = [...(e.target.files || [])];
   e.target.value = "";
-  if (!f) return;
-  askImageDataUrl = await fileToDataUrl(f);
-  document.getElementById("askImgName").textContent = f.name;
-  document.getElementById("askImgChip").style.display = "inline-flex";
+  for (const f of files) {
+    await attachDocumentFile(f);
+  }
 });
 document.getElementById("ocrFileInput").addEventListener("change", async e => {
   const f = e.target.files[0];
@@ -2378,11 +2756,8 @@ wsEl.addEventListener("drop", async e => {
   if (!document.getElementById("view-chat").classList.contains("active")) return;
   e.preventDefault();
   wsEl.classList.remove("drag-chat");
-  const f = e.dataTransfer.files[0];
-  if (f && f.type && f.type.startsWith("image/")) {
-    askImageDataUrl = await fileToDataUrl(f);
-    document.getElementById("askImgName").textContent = f.name || "dropped-image.png";
-    document.getElementById("askImgChip").style.display = "inline-flex";
+  for (const f of [...(e.dataTransfer.files || [])]) {
+    await attachDocumentFile(f);
   }
 });
 

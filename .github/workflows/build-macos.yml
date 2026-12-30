@@ -27,7 +27,7 @@ jobs:
 
       - name: Validate backend, cloud client, scripts, and SQLite FTS5 self-test
         run: |
-          python3 -m py_compile backend.py cloud_client.py
+          python3 -m py_compile backend.py cloud_client.py mac_tools.py
           bash -n install-mac.sh download-qwen35-4b.sh scripts/build-dmg.sh scripts/setup-dev-cert.sh
           python3 - <<'PY'
           import json, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request

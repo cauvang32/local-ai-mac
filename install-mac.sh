@@ -41,6 +41,7 @@ else
   mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
   cp "$SCRIPT_DIR/backend.py" "${APP_BUNDLE}/Contents/Resources/backend.py"
   cp "$SCRIPT_DIR/cloud_client.py" "${APP_BUNDLE}/Contents/Resources/cloud_client.py"
+  cp "$SCRIPT_DIR/mac_tools.py" "${APP_BUNDLE}/Contents/Resources/mac_tools.py"
   cp "$SCRIPT_DIR/ui.html" "${APP_BUNDLE}/Contents/Resources/ui.html"
   cp "$SCRIPT_DIR/hud.html" "${APP_BUNDLE}/Contents/Resources/hud.html"
   cp "$SCRIPT_DIR/download-qwen35-4b.sh" "${SUPPORT_DIR}/download-qwen35-4b.sh"

@@ -3,7 +3,14 @@
 A clean, native, privacy-first AI app for **macOS** (Universal `arm64` + `x86_64`, macOS 14–26 Tahoe) and **Windows 10 & Windows 11** (`x64` + `arm64`). Run models privately on-device with `llama.cpp` or Ollama, and switch to any cloud provider when you want extra power.
 
 ## Highlights
-- **Truly Native macOS Experience (`macos/*.swift`):** Built with modular AppKit (`NSToolbar`, Liquid Glass on macOS 26 Tahoe, `NSGlassEffectView` floating HUD, live System Accent Color sync, `ScreenCaptureKit` + `SCContentSharingPicker`, native `PDFKit`, `SFSpeechRecognizer`, `SMAppService` Login Item, `NSServices`, and `UNUserNotificationCenter`).
+- **Truly Native macOS Experience (`macos/*.swift`):** Built with modular AppKit (`NSToolbar`, Liquid Glass on macOS 26 Tahoe, `NSGlassEffectView` floating HUD, live System Accent Color sync, Freeze-Frame `ScreenCaptureKit` + `SCContentSharingPicker`, **Instant Apple Vision OCR (<0.2s, 0 VRAM)** + QR detection + scanned PDF OCR, real **Accessibility Writing Tools** with `⌘↩` in-place replacement, `SFSpeechRecognizer` + `AVSpeechSynthesizer` Read Aloud, `SMAppService` Login Item, `NSServices`, and `UNUserNotificationCenter`).
+- **Continuous Mac Apps & Personal Assistant Tools (`MacToolsManager.swift` + `mac_tools.py`):** Toggle **Mac Tools** in Chat or HUD so Local AI can chain native macOS tools continuously across multiple steps (works with local GGUF/`llama-server`, Ollama, MLX, LM Studio, and OpenAI/Gemini/Claude):
+  - **Apple Calendar (`EventKit`):** Read upcoming schedule and create events.
+  - **Apple Reminders (`EventKit`):** List, add, and complete tasks.
+  - **Apple Notes:** Search, read, and save new notes.
+  - **Live Weather (`CoreLocation` + Open-Meteo):** Current conditions & 7-day forecast for your location or any city.
+  - **Safari / Chrome / Arc / Brave / Edge, Apple Mail, Contacts, Finder Selection, My Files & Mac System Status.**
+- **Daily Productivity Essentials:** Multi-turn floating HUD with prompt history (`↑`/`↓`) and **Continue in Chat**, multi-file chat attachments (`.pdf`, `.docx`, code, images), full-text search across all past chat messages, pinned chats, Edit & Regenerate, `/` slash prompt templates (`/agenda`, `/weather`, `/notes`, `/page`, `/fix`, `/translate`, `/email`, `/commit`), RAM-aware model recommendations, and **one-click `llama-server` install** on both macOS and Windows.
 - **Truly Native Windows 10 & 11 Experience (`windows/LocalAI/*.cs`):** Built with C# .NET 8, WPF + Win32 DWM/PInvoke, Edge WebView2, and WinRT:
   - **Windows 11:** Real Mica main window, Acrylic floating HUD, native Rounded Corners, native Snap Layouts on Maximize hover, and Segoe UI Variable + Segoe Fluent Icons.
   - **Windows 10 (1903–22H2):** Immersive Dark Mode titlebar, Acrylic floating HUD, crisp Aero Snap, and Segoe UI + Segoe MDL2 Assets.

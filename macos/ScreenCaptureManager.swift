@@ -7,13 +7,23 @@ struct ScreenCaptureResult {
     let dataURL: String
     let error: String
     let cancelled: Bool
+    let barcodes: [String]
+
+    init(ok: Bool, dataURL: String, error: String, cancelled: Bool, barcodes: [String] = []) {
+        self.ok = ok
+        self.dataURL = dataURL
+        self.error = error
+        self.cancelled = cancelled
+        self.barcodes = barcodes
+    }
 }
 
-// MARK: - Fullscreen Interactive Crosshair Selection Overlay
+// MARK: - Fullscreen Interactive Crosshair Selection Overlay (with Freeze-Frame Backdrop)
 private final class RegionSelectionView: NSView {
+    var frozenImage: CGImage?
     var startPoint: NSPoint?
     var currentPoint: NSPoint?
-    var onSelectionComplete: ((NSRect?) -> Void)?
+    var onSelectionComplete: ((NSRect?, CGImage?) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -37,7 +47,7 @@ private final class RegionSelectionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard let s = startPoint else {
-            onSelectionComplete?(nil)
+            onSelectionComplete?(nil, nil)
             return
         }
         let e = convert(event.locationInWindow, from: nil)
@@ -52,25 +62,43 @@ private final class RegionSelectionView: NSView {
         needsDisplay = true
 
         guard localRect.width >= 8 && localRect.height >= 8, let win = window else {
-            onSelectionComplete?(nil)
+            onSelectionComplete?(nil, nil)
             return
         }
+        let cropped = cropFromFrozen(localRect: localRect)
         let screenRect = win.convertToScreen(localRect)
-        onSelectionComplete?(screenRect)
+        onSelectionComplete?(screenRect, cropped)
+    }
+
+    private func cropFromFrozen(localRect: NSRect) -> CGImage? {
+        guard let img = frozenImage, bounds.width > 0, bounds.height > 0 else { return nil }
+        let sx = CGFloat(img.width) / bounds.width
+        let sy = CGFloat(img.height) / bounds.height
+        // Cocoa view origin is bottom-left; CGImage cropping origin is top-left
+        let cropX = max(0, (localRect.minX * sx).rounded(.down))
+        let cropY = max(0, ((bounds.height - localRect.maxY) * sy).rounded(.down))
+        let cropW = min(CGFloat(img.width) - cropX, (localRect.width * sx).rounded(.up))
+        let cropH = min(CGFloat(img.height) - cropY, (localRect.height * sy).rounded(.up))
+        guard cropW >= 2 && cropH >= 2 else { return nil }
+        return img.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH))
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        onSelectionComplete?(nil)
+        onSelectionComplete?(nil, nil)
     }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Escape
-            onSelectionComplete?(nil)
+            onSelectionComplete?(nil, nil)
         }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.0, alpha: 0.24).setFill()
+        if let frozen = frozenImage, let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.draw(frozen, in: bounds)
+        }
+
+        NSColor(calibratedWhite: 0.0, alpha: 0.28).setFill()
         bounds.fill()
 
         guard let s = startPoint, let c = currentPoint else {
@@ -85,11 +113,16 @@ private final class RegionSelectionView: NSView {
         )
         guard rect.width >= 2 && rect.height >= 2 else { return }
 
-        // Clear cutout so the selected area stays completely bright & sharp
+        // Redraw bright crisp frozen content (or clear cutout if live) inside selection
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current?.compositingOperation = .copy
-        NSColor.clear.setFill()
-        rect.fill()
+        if let frozen = frozenImage, let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.clip(to: rect)
+            ctx.draw(frozen, in: bounds)
+        } else {
+            NSGraphicsContext.current?.compositingOperation = .copy
+            NSColor.clear.setFill()
+            rect.fill()
+        }
         NSGraphicsContext.restoreGraphicsState()
 
         // Crisp accent border
@@ -187,21 +220,42 @@ final class ScreenCaptureManager: NSObject, SCContentSharingPickerObserver {
                 win.orderOut(nil)
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                self.presentSelectionOverlays { [weak self] selectedCocoaRect in
-                    guard let self = self else { return }
-                    guard let cocoaRect = selectedCocoaRect else {
-                        self.restoreWindows(previouslyVisible)
-                        completion(ScreenCaptureResult(ok: false, dataURL: "", error: "Capture cancelled", cancelled: true))
-                        return
-                    }
-
-                    // Let compositor remove the overlay windows cleanly before taking the screenshot
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        self.captureQuartzRect(self.cocoaRectToQuartz(cocoaRect)) { result in
-                            DispatchQueue.main.async {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                // Capture freeze-frame snapshots BEFORE showing overlay so hover menus/tooltips stay frozen!
+                self.captureAllDisplayFreezeFrames { frozenByDisplay in
+                    DispatchQueue.main.async {
+                        self.presentSelectionOverlays(frozenByDisplay: frozenByDisplay) { [weak self] selectedCocoaRect, croppedCG in
+                            guard let self = self else { return }
+                            guard let cocoaRect = selectedCocoaRect else {
                                 self.restoreWindows(previouslyVisible)
-                                completion(result)
+                                completion(ScreenCaptureResult(ok: false, dataURL: "", error: "Capture cancelled", cancelled: true))
+                                return
+                            }
+
+                            if let cropped = croppedCG {
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    let encoded = Self.encodeResizedPNGDataURL(cropped)
+                                    let codes = VisionOCRManager.shared.recognize(cgImage: cropped).barcodes
+                                    DispatchQueue.main.async {
+                                        self.restoreWindows(previouslyVisible)
+                                        if let dataURL = encoded {
+                                            completion(ScreenCaptureResult(ok: true, dataURL: dataURL, error: "", cancelled: false, barcodes: codes))
+                                        } else {
+                                            completion(ScreenCaptureResult(ok: false, dataURL: "", error: "Failed to encode captured area.", cancelled: false))
+                                        }
+                                    }
+                                }
+                                return
+                            }
+
+                            // Live ScreenCaptureKit fallback if display freeze-frame wasn't available
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                self.captureQuartzRect(self.cocoaRectToQuartz(cocoaRect)) { result in
+                                    DispatchQueue.main.async {
+                                        self.restoreWindows(previouslyVisible)
+                                        completion(result)
+                                    }
+                                }
                             }
                         }
                     }
@@ -328,19 +382,69 @@ final class ScreenCaptureManager: NSObject, SCContentSharingPickerObserver {
         }
     }
 
-    private func presentSelectionOverlays(onComplete: @escaping (NSRect?) -> Void) {
+    private func displayID(for screen: NSScreen) -> CGDirectDisplayID {
+        return (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+
+    private func captureAllDisplayFreezeFrames(completion: @escaping ([CGDirectDisplayID: CGImage]) -> Void) {
+        let screens = NSScreen.screens
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var snapshots: [CGDirectDisplayID: CGImage] = [:]
+
+        for screen in screens {
+            let did = displayID(for: screen)
+            let qRect = cocoaRectToQuartz(screen.frame)
+            group.enter()
+            captureRawQuartzImage(qRect) { cgImg in
+                if let img = cgImg {
+                    lock.lock()
+                    snapshots[did] = img
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            completion(snapshots)
+        }
+    }
+
+    private func captureRawQuartzImage(_ quartzRect: CGRect, completion: @escaping (CGImage?) -> Void) {
+        if #available(macOS 26.0, *) {
+            let cfg = SCScreenshotConfiguration()
+            cfg.showsCursor = false
+            cfg.dynamicRange = .sdr
+            SCScreenshotManager.captureScreenshot(rect: quartzRect, configuration: cfg) { output, _ in
+                completion(output?.sdrImage)
+            }
+            return
+        }
+        if #available(macOS 15.2, *) {
+            SCScreenshotManager.captureImage(in: quartzRect) { cgImage, _ in
+                completion(cgImage)
+            }
+            return
+        }
+        completion(nil)
+    }
+
+    private func presentSelectionOverlays(
+        frozenByDisplay: [CGDirectDisplayID: CGImage],
+        onComplete: @escaping (NSRect?, CGImage?) -> Void
+    ) {
         dismissOverlays()
         var finished = false
-        let finish: (NSRect?) -> Void = { [weak self] rect in
+        let finish: (NSRect?, CGImage?) -> Void = { [weak self] rect, img in
             guard !finished else { return }
             finished = true
             self?.dismissOverlays()
-            onComplete(rect)
+            onComplete(rect, img)
         }
 
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 53 {
-                finish(nil)
+                finish(nil, nil)
                 return nil
             }
             return event
@@ -364,6 +468,7 @@ final class ScreenCaptureManager: NSObject, SCContentSharingPickerObserver {
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
             let selView = RegionSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            selView.frozenImage = frozenByDisplay[displayID(for: screen)]
             selView.onSelectionComplete = finish
             panel.contentView = selView
             panel.orderFrontRegardless()

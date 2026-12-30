@@ -32,7 +32,7 @@ jobs:
         run: |
           $env:PYTHONUTF8 = "1"
           $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-          python -m py_compile backend.py cloud_client.py scripts/make-ico.py
+          python -m py_compile backend.py cloud_client.py mac_tools.py scripts/make-ico.py
           @'
           import json, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
           from pathlib import Path

@@ -236,13 +236,14 @@ def build_openai_payload(
     messages: list[dict[str, Any]],
     image_data_url: str = "",
     stream: bool = True,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     base = provider["base_url"].rstrip("/")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
-        "User-Agent": "LocalAI/2.0",
+        "User-Agent": "LocalAI/2.5",
     }
     api_key = provider.get("api_key", "").strip()
     if api_key:
@@ -251,12 +252,30 @@ def build_openai_payload(
         headers["HTTP-Referer"] = "https://github.com/cauvang32/local-ai-mac"
         headers["X-Title"] = "Local AI"
 
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            last_user_idx = i
+
     formatted: list[dict[str, Any]] = []
     for idx, m in enumerate(messages):
         role = m.get("role", "user")
+        if role == "tool":
+            formatted.append({
+                "role": "tool",
+                "tool_call_id": str(m.get("tool_call_id") or "call_0"),
+                "content": str(m.get("content", "")),
+            })
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            formatted.append({
+                "role": "assistant",
+                "content": m.get("content") or "",
+                "tool_calls": m["tool_calls"],
+            })
+            continue
         content = m.get("content", "")
-        is_last_user = role == "user" and idx == len(messages) - 1
-        if is_last_user and image_data_url:
+        if idx == last_user_idx and image_data_url:
             img_url = (
                 image_data_url
                 if image_data_url.startswith("data:")
@@ -279,6 +298,9 @@ def build_openai_payload(
         "messages": formatted,
         "stream": stream,
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     return url, headers, payload
 
 
@@ -287,6 +309,7 @@ def build_anthropic_payload(
     messages: list[dict[str, Any]],
     image_data_url: str = "",
     stream: bool = True,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     base = provider["base_url"].rstrip("/")
     url = base if base.endswith("/messages") else f"{base}/messages"
@@ -294,36 +317,71 @@ def build_anthropic_payload(
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
         "anthropic-version": "2023-06-01",
-        "User-Agent": "LocalAI/2.0",
+        "User-Agent": "LocalAI/2.5",
     }
     api_key = provider.get("api_key", "").strip()
     if api_key:
         headers["x-api-key"] = api_key
 
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            last_user_idx = i
+
     system_parts: list[str] = []
     anth_msgs: list[dict[str, Any]] = []
     for idx, m in enumerate(messages):
         role = m.get("role", "user")
-        content = str(m.get("content", ""))
         if role == "system":
+            content = str(m.get("content", ""))
             if content:
                 system_parts.append(content)
             continue
-        is_last_user = role == "user" and idx == len(messages) - 1
-        if is_last_user and image_data_url:
-            mime, b64 = _parse_data_url(image_data_url)
-            block_content: Any = [
-                {
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": mime, "data": b64},
-                },
-                {"type": "text", "text": content},
-            ]
+
+        if role == "tool":
+            anth_role = "user"
+            block_content: Any = [{
+                "type": "tool_result",
+                "tool_use_id": str(m.get("tool_call_id") or "call_0"),
+                "content": str(m.get("content", "")),
+            }]
+        elif role == "assistant" and m.get("tool_calls"):
+            anth_role = "assistant"
+            blocks: list[dict[str, Any]] = []
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                blocks.append({"type": "text", "text": txt})
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except Exception:
+                    parsed_args = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": str(tc.get("id") or "call_0"),
+                    "name": str(fn.get("name") or ""),
+                    "input": parsed_args if isinstance(parsed_args, dict) else {},
+                })
+            block_content = blocks
         else:
-            block_content = content
+            anth_role = "assistant" if role == "assistant" else "user"
+            content = str(m.get("content", ""))
+            if idx == last_user_idx and image_data_url:
+                mime, b64 = _parse_data_url(image_data_url)
+                block_content = [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": mime, "data": b64},
+                    },
+                    {"type": "text", "text": content},
+                ]
+            else:
+                block_content = content
 
         # Merge consecutive same-role messages (Anthropic requires alternating user/assistant)
-        if anth_msgs and anth_msgs[-1]["role"] == role:
+        if anth_msgs and anth_msgs[-1]["role"] == anth_role:
             prev = anth_msgs[-1]["content"]
             if isinstance(prev, list) or isinstance(block_content, list):
                 prev_list = prev if isinstance(prev, list) else [{"type": "text", "text": str(prev)}]
@@ -332,7 +390,7 @@ def build_anthropic_payload(
             else:
                 anth_msgs[-1]["content"] = f"{prev}\n\n{block_content}"
         else:
-            anth_msgs.append({"role": role, "content": block_content})
+            anth_msgs.append({"role": anth_role, "content": block_content})
 
     payload: dict[str, Any] = {
         "model": provider["model"],
@@ -342,6 +400,16 @@ def build_anthropic_payload(
     }
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
+    if tools:
+        payload["tools"] = [
+            {
+                "name": t["function"]["name"],
+                "description": t["function"].get("description", ""),
+                "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}}),
+            }
+            for t in tools
+            if isinstance(t.get("function"), dict)
+        ]
     return url, headers, payload
 
 
@@ -350,19 +418,24 @@ def chat_stream_cloud(
     messages: list[dict[str, Any]],
     image_data_url: str = "",
     cancel_event: threading.Event | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> Iterator[tuple[str, Any]]:
-    """Stream ('thinking', text), ('content', text), and ('stats', dict) from a 3rd-party API."""
+    """Stream ('thinking', text), ('content', text), ('tool_calls', list), and ('stats', dict) from a 3rd-party API."""
     api_type = provider.get("api_type", "openai")
     if api_type == "anthropic":
-        url, headers, payload = build_anthropic_payload(provider, messages, image_data_url, stream=True)
+        url, headers, payload = build_anthropic_payload(provider, messages, image_data_url, stream=True, tools=tools)
     else:
-        url, headers, payload = build_openai_payload(provider, messages, image_data_url, stream=True)
+        url, headers, payload = build_openai_payload(provider, messages, image_data_url, stream=True, tools=tools)
 
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
     t0 = time.time()
     chunks_n = 0
     usage_tokens = 0
     label = f"☁ {provider.get('name') or provider.get('model')}"
+
+    # Accumulators for native tool calls
+    oa_tool_calls: dict[int, dict[str, str]] = {}
+    anth_tool_blocks: dict[int, dict[str, str]] = {}
 
     try:
         resp_ctx = urllib.request.urlopen(req, timeout=180.0)
@@ -387,7 +460,16 @@ def chat_stream_cloud(
 
             if api_type == "anthropic":
                 ev_type = data.get("type", "")
-                if ev_type == "content_block_delta":
+                if ev_type == "content_block_start":
+                    cb = data.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        idx = int(data.get("index") or 0)
+                        anth_tool_blocks[idx] = {
+                            "id": str(cb.get("id") or f"anth_{idx}"),
+                            "name": str(cb.get("name") or ""),
+                            "arguments": "",
+                        }
+                elif ev_type == "content_block_delta":
                     delta = data.get("delta") or {}
                     if delta.get("type") == "thinking_delta" and delta.get("thinking"):
                         chunks_n += 1
@@ -395,6 +477,10 @@ def chat_stream_cloud(
                     elif delta.get("type") == "text_delta" and delta.get("text"):
                         chunks_n += 1
                         yield ("content", delta["text"])
+                    elif delta.get("type") == "input_json_delta":
+                        idx = int(data.get("index") or 0)
+                        if idx in anth_tool_blocks:
+                            anth_tool_blocks[idx]["arguments"] += str(delta.get("partial_json") or "")
                 elif ev_type == "message_delta":
                     usage = data.get("usage") or {}
                     if usage.get("output_tokens"):
@@ -421,6 +507,33 @@ def chat_stream_cloud(
                 if content:
                     chunks_n += 1
                     yield ("content", content)
+                for tc in (delta.get("tool_calls") or []):
+                    idx = int(tc.get("index") or 0)
+                    slot = oa_tool_calls.setdefault(idx, {"id": f"call_{idx}", "name": "", "arguments": ""})
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["arguments"] += str(fn["arguments"])
+
+    final_calls: list[dict[str, Any]] = []
+    raw_slots = [anth_tool_blocks[k] for k in sorted(anth_tool_blocks)] if api_type == "anthropic" else [oa_tool_calls[k] for k in sorted(oa_tool_calls)]
+    for s in raw_slots:
+        if not s.get("name"):
+            continue
+        try:
+            parsed = json.loads(s["arguments"]) if s.get("arguments") else {}
+        except Exception:
+            parsed = {}
+        final_calls.append({
+            "id": s["id"],
+            "name": s["name"],
+            "arguments": parsed if isinstance(parsed, dict) else {},
+        })
+    if final_calls:
+        yield ("tool_calls", final_calls)
 
     elapsed = max(0.05, time.time() - t0)
     tokens = usage_tokens or chunks_n

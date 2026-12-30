@@ -85,6 +85,45 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 app.showMainWindow()
             }
 
+        case "openConversationInMain":
+            let convId = (dict["conv_id"] as? String) ?? ""
+            app.openConversationInMainWindow(convId: convId)
+
+        case "visionOcr":
+            let dataURL = (dict["image_data_url"] as? String) ?? ""
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = VisionOCRManager.shared.recognize(dataURL: dataURL)
+                Self.resolveRequest(senderWV, reqId: reqId, payload: [
+                    "ok": res.ok,
+                    "text": res.text,
+                    "barcodes": res.barcodes,
+                    "elapsed_ms": res.elapsedMs,
+                    "error": res.error,
+                ])
+            }
+
+        case "replaceSelection":
+            let text = (dict["text"] as? String) ?? ""
+            app.replacePreviousAppSelection(with: text) { ok, msg in
+                Self.resolveRequest(senderWV, reqId: reqId, payload: ["ok": ok, "message": msg])
+            }
+
+        case "speakText":
+            let text = (dict["text"] as? String) ?? ""
+            let lang = (dict["language"] as? String) ?? ""
+            VisionOCRManager.shared.speak(text, language: lang)
+
+        case "stopSpeaking":
+            VisionOCRManager.shared.stopSpeaking()
+
+        case "openExternalUrl":
+            let raw = (dict["url"] as? String) ?? ""
+            if let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               ["http", "https", "mailto", "weather"].contains(scheme) {
+                NSWorkspace.shared.open(url)
+            }
+
         case "setGlobalCmdShiftS":
             let enabled = (dict["enabled"] as? Bool) ?? true
             app.setGlobalCmdShiftSEnabled(enabled)
@@ -107,6 +146,7 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 Self.resolveRequest(senderWV, reqId: reqId, payload: [
                     "ok": result.ok,
                     "data_url": result.dataURL,
+                    "barcodes": result.barcodes,
                     "error": result.error,
                     "cancelled": result.cancelled,
                 ])
@@ -331,12 +371,17 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             return FileManager.default.fileExists(atPath: legacy.path)
         }()
 
+        let toolPerms = MacToolsManager.shared.permissionsSnapshot()
         let finish: (String) -> Void = { notifStatus in
             completion([
                 "screen_recording": screenGranted ? "granted" : "denied",
                 "microphone": micStatus,
                 "speech": speechStatus,
                 "notifications": notifStatus,
+                "accessibility": toolPerms["accessibility"] ?? "denied",
+                "calendar": toolPerms["calendar"] ?? "not_determined",
+                "reminders": toolPerms["reminders"] ?? "not_determined",
+                "contacts": toolPerms["contacts"] ?? "not_determined",
                 "launch_at_login": loginEnabled,
             ])
         }
@@ -369,6 +414,16 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             urlStr = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
         case "loginItems":
             urlStr = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        case "accessibility":
+            urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case "calendar":
+            urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+        case "reminders":
+            urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Reminders"
+        case "contacts":
+            urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts"
+        case "automation":
+            urlStr = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         default:
             urlStr = "x-apple.systempreferences:com.apple.preference.security"
         }
@@ -401,6 +456,9 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             } else {
                 completion()
             }
+        case "accessibility":
+            _ = SelectionBridge.requestAccessibilityPermission()
+            completion()
         default:
             completion()
         }

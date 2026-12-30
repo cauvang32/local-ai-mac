@@ -36,10 +36,13 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import cloud_client
+import mac_tools
 
 DEFAULT_PORT = 11435
 DEFAULT_LLAMA_HOST = "http://127.0.0.1:8080"
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+DEFAULT_LMSTUDIO_HOST = "http://127.0.0.1:1234"
+DEFAULT_MLX_HOST = "http://127.0.0.1:8081"
 
 if sys.platform == "darwin":
     DEFAULT_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "LocalAI"
@@ -62,6 +65,7 @@ WIN_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WIN_RUN_REG_NAME = "LocalAI"
 MAX_JSON_BODY_BYTES = 50 * 1024 * 1024
 NATIVE_HELPER_BIN: str = os.environ.get("LOCALAI_NATIVE_HELPER", "").strip()
+NATIVE_BRIDGE_URL: str = os.environ.get("LOCALAI_NATIVE_BRIDGE_URL", "").strip()
 _GPU_CACHE_LOCK = threading.Lock()
 _GPU_INFO_STATIC: dict[str, Any] | None = None
 _BATT_CACHE: tuple[float, bool] = (0.0, False)
@@ -198,6 +202,18 @@ TRANSFORM_PROMPTS = {
 }
 
 
+DEFAULT_PROMPT_TEMPLATES: list[dict[str, str]] = [
+    {"cmd": "/agenda", "label": "Today's Agenda & Weather", "prompt": "Check my Apple Calendar events for today and tomorrow, my incomplete Reminders, and the current weather, then give me a concise daily briefing."},
+    {"cmd": "/weather", "label": "Local Weather", "prompt": "Check the current weather and 3-day forecast for my location and summarize what to expect."},
+    {"cmd": "/notes", "label": "Search Apple Notes", "prompt": "Search my Apple Notes for: "},
+    {"cmd": "/page", "label": "Summarize Browser Tab", "prompt": "Read my active browser tab and summarize the key points clearly."},
+    {"cmd": "/fix", "label": "Fix Grammar", "prompt": "Fix grammar, spelling, and clarity without changing meaning. Output only the improved text:\n\n"},
+    {"cmd": "/translate", "label": "Translate EN ↔ VI", "prompt": "Translate naturally between English and Vietnamese while keeping tone and formatting:\n\n"},
+    {"cmd": "/email", "label": "Draft Reply", "prompt": "Draft a concise, polite, professional reply to this message:\n\n"},
+    {"cmd": "/commit", "label": "Git Commit Message", "prompt": "Write a crisp Conventional Commits message (subject + brief bullets) for these changes:\n\n"},
+]
+
+
 class SettingsStore:
     def __init__(self, path: Path = DEFAULT_SETTINGS_PATH) -> None:
         self.path = Path(path)
@@ -212,6 +228,9 @@ class SettingsStore:
             "global_cmd_shift_s": True,
             "global_capture_shortcut": "alt+shift+s",
             "snipping_tool_hud": False,
+            "mac_tools_enabled": True,
+            "enabled_tools": dict(mac_tools.DEFAULT_ENABLED_GROUPS),
+            "prompt_templates": list(DEFAULT_PROMPT_TEMPLATES),
             "default_engine": "local",
             "default_gguf_path": "",
             "default_ollama_model": "",
@@ -225,6 +244,10 @@ class SettingsStore:
                 try:
                     data = json.loads(self.path.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
+                        if isinstance(data.get("enabled_tools"), dict):
+                            merged_tools = dict(mac_tools.DEFAULT_ENABLED_GROUPS)
+                            merged_tools.update({str(k): bool(v) for k, v in data["enabled_tools"].items()})
+                            data["enabled_tools"] = merged_tools
                         defaults.update(data)
                 except Exception:
                     pass
@@ -244,7 +267,8 @@ class SettingsStore:
         cur = self.get()
         allowed = (
             "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "global_cmd_shift_s",
-            "global_capture_shortcut", "snipping_tool_hud", "default_engine",
+            "global_capture_shortcut", "snipping_tool_hud", "mac_tools_enabled", "enabled_tools",
+            "prompt_templates", "default_engine",
             "default_gguf_path", "default_ollama_model", "voice_engine", "voice_language",
             "whisper_model_path", "tinyasr_cmd",
         )
@@ -470,6 +494,7 @@ class LocalStore:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     lang TEXT NOT NULL DEFAULT 'General',
+                    pinned INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL
                 );
 
@@ -485,37 +510,102 @@ class LocalStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conv_id, id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    conv_id UNINDEXED, content, content='messages', content_rowid='id', tokenize='porter unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, conv_id, content) VALUES (new.id, new.conv_id, new.content);
+                END;
+                CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, conv_id, content) VALUES ('delete', old.id, old.conv_id, old.content);
+                END;
+                CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, conv_id, content) VALUES ('delete', old.id, old.conv_id, old.content);
+                    INSERT INTO messages_fts(rowid, conv_id, content) VALUES (new.id, new.conv_id, new.content);
+                END;
                 """
             )
+            # Safe schema migration for existing DBs
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(conversations)").fetchall()}
+            if "pinned" not in cols:
+                self._conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            # Backfill messages_fts once if existing messages predate FTS index
+            msg_cnt = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            if msg_cnt > 0:
+                fts_cnt = self._conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
+                if fts_cnt == 0:
+                    self._conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
             self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def list_conversations(self, limit: int = 80) -> list[dict[str, Any]]:
+    def list_conversations(self, limit: int = 80, query: str = "") -> list[dict[str, Any]]:
+        q = (query or "").strip()
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, title, lang, updated_at FROM conversations ORDER BY updated_at DESC LIMIT ?",
-                (limit,),
+            if not q:
+                rows = self._conn.execute(
+                    "SELECT id, title, lang, pinned, updated_at FROM conversations "
+                    "ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+            seen: dict[str, dict[str, Any]] = {}
+            like_pat = f"%{q}%"
+            title_rows = self._conn.execute(
+                "SELECT id, title, lang, pinned, updated_at FROM conversations "
+                "WHERE title LIKE ? ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                (like_pat, limit),
             ).fetchall()
-            return [dict(r) for r in rows]
+            for r in title_rows:
+                item = dict(r)
+                item["snippet"] = ""
+                seen[r["id"]] = item
+
+            fts_q = self._build_fts_query(q)
+            if fts_q:
+                try:
+                    msg_rows = self._conn.execute(
+                        "SELECT c.id, c.title, c.lang, c.pinned, c.updated_at, m.content "
+                        "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid "
+                        "JOIN conversations c ON c.id = m.conv_id "
+                        "WHERE messages_fts MATCH ? ORDER BY bm25(messages_fts) ASC LIMIT ?",
+                        (fts_q, limit),
+                    ).fetchall()
+                    for r in msg_rows:
+                        cid = r["id"]
+                        snippet = " ".join(str(r["content"]).split())[:120]
+                        if cid not in seen:
+                            seen[cid] = {
+                                "id": cid, "title": r["title"], "lang": r["lang"],
+                                "pinned": r["pinned"], "updated_at": r["updated_at"],
+                                "snippet": snippet,
+                            }
+                        elif not seen[cid].get("snippet"):
+                            seen[cid]["snippet"] = snippet
+                except Exception:
+                    pass
+            return sorted(seen.values(), key=lambda x: (int(x.get("pinned") or 0), float(x.get("updated_at") or 0)), reverse=True)[:limit]
 
     def create_conversation(self, title: str = "New Chat", lang: str = "General") -> dict[str, Any]:
         cid = uuid.uuid4().hex[:12]
         now = time.time()
         with self._lock:
             self._conn.execute(
-                "INSERT INTO conversations(id, title, lang, updated_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO conversations(id, title, lang, pinned, updated_at) VALUES (?, ?, ?, 0, ?)",
                 (cid, title[:80], lang, now),
             )
             self._conn.commit()
-        return {"id": cid, "title": title[:80], "lang": lang, "updated_at": now}
+        return {"id": cid, "title": title[:80], "lang": lang, "pinned": 0, "updated_at": now}
 
     def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
         with self._lock:
             conv = self._conn.execute(
-                "SELECT id, title, lang, updated_at FROM conversations WHERE id = ?", (conv_id,)
+                "SELECT id, title, lang, pinned, updated_at FROM conversations WHERE id = ?", (conv_id,)
             ).fetchone()
             if conv is None:
                 return None
@@ -547,6 +637,40 @@ class LocalStore:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    def pin_conversation(self, conv_id: str, pinned: bool) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE conversations SET pinned = ? WHERE id = ?",
+                (1 if pinned else 0, conv_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def truncate_conversation(self, conv_id: str, keep_count: int) -> bool:
+        keep = max(0, int(keep_count))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM messages WHERE conv_id = ? ORDER BY id ASC", (conv_id,)
+            ).fetchall()
+            to_delete = [r["id"] for r in rows[keep:]]
+            for mid in to_delete:
+                self._conn.execute("DELETE FROM messages WHERE id = ?", (mid,))
+            self._conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (time.time(), conv_id))
+            self._conn.commit()
+            return True
+
+    def import_conversation(self, title: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        first_user = next((str(m.get("content", "")).strip() for m in messages if m.get("role") == "user" and str(m.get("content", "")).strip()), "")
+        resolved_title = (title.strip() or (first_user.splitlines()[0] if first_user else "HUD Chat"))[:48]
+        conv = self.create_conversation(title=resolved_title)
+        cid = conv["id"]
+        for m in messages:
+            role = str(m.get("role", "user"))
+            content = str(m.get("content", "")).strip()
+            if role in ("user", "assistant") and content:
+                self.add_message(cid, role, content)
+        return conv
 
     def delete_conversation(self, conv_id: str) -> bool:
         with self._lock:
@@ -1062,7 +1186,7 @@ def is_on_battery() -> bool:
 
 
 class LlamaRuntimeInstaller:
-    """One-click Windows llama-server.exe downloader from official ggml-org/llama.cpp releases."""
+    """One-click macOS & Windows llama-server downloader from official ggml-org/llama.cpp releases."""
 
     API_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 
@@ -1083,8 +1207,8 @@ class LlamaRuntimeInstaller:
         self._cancel.set()
 
     def start(self, flavor: str = "auto") -> tuple[bool, str]:
-        if sys.platform != "win32":
-            return False, "Automatic llama-server installer is for Windows. On macOS, run: brew install llama.cpp"
+        if sys.platform not in ("win32", "darwin"):
+            return False, "Automatic llama-server installer supports macOS and Windows."
         with self._lock:
             if self._state["status"] == "downloading":
                 return False, "Already installing llama-server…"
@@ -1099,16 +1223,27 @@ class LlamaRuntimeInstaller:
         return True, "Installing llama-server…"
 
     @staticmethod
-    def _pick_assets(assets: list[dict[str, Any]], flavor: str, arch: str) -> list[dict[str, Any]]:
+    def _pick_assets(assets: list[dict[str, Any]], flavor: str, arch: str, target_os: str = "") -> list[dict[str, Any]]:
+        os_key = target_os or ("darwin" if sys.platform == "darwin" else "win32")
         is_arm = "arm" in arch.lower() or "aarch64" in arch.lower()
-        zips = [a for a in assets if str(a.get("name", "")).lower().endswith(".zip")]
+        archives = [
+            a for a in assets
+            if str(a.get("name", "")).lower().endswith((".zip", ".tar.gz", ".tgz"))
+        ]
 
         def find_one(*needles: str) -> dict[str, Any] | None:
-            for a in zips:
+            for a in archives:
                 nm = str(a.get("name", "")).lower()
                 if all(n in nm for n in needles) and not nm.startswith("cudart-"):
                     return a
             return None
+
+        if os_key == "darwin":
+            if is_arm:
+                a = find_one("macos", "arm64") or find_one("osx", "arm64")
+            else:
+                a = find_one("macos", "x64") or find_one("macos", "x86_64") or find_one("osx", "x64")
+            return [a] if a else []
 
         if is_arm:
             a = find_one("win-vulkan", "arm64") or find_one("win-cpu", "arm64") or find_one("win", "arm64")
@@ -1126,7 +1261,7 @@ class LlamaRuntimeInstaller:
             mname = str(main.get("name", "")).lower()
             mver = re.search(r"cuda-(\d+\.\d+)", mname)
             ver_tag = f"cuda-{mver.group(1)}" if mver else "cuda-12"
-            for a in zips:
+            for a in archives:
                 nm = str(a.get("name", "")).lower()
                 if nm.startswith("cudart-") and ver_tag in nm and "x64" in nm:
                     out.append(a)
@@ -1137,27 +1272,33 @@ class LlamaRuntimeInstaller:
             a = find_one("win-cpu", "x64") or find_one("win-avx2", "x64")
             return [a] if a else []
 
-        # Default "auto" / "vulkan": Vulkan works fast on NVIDIA, AMD, and Intel GPUs with ~30 MB download
         a = find_one("win-vulkan", "x64") or find_one("win-cpu", "x64")
         return [a] if a else []
 
     def _run(self, flavor: str) -> None:
+        import tarfile
+
         tmp_dir = Path(tempfile.mkdtemp(prefix="localai-llama-"))
+        is_mac = sys.platform == "darwin"
+        target_bin = "llama-server" if is_mac else "llama-server.exe"
         try:
             hw = get_hardware_info()
             arch = str(hw.get("arch") or platform.machine() or "AMD64")
             if flavor == "auto":
-                flavor = "cpu" if ("arm" in arch.lower() or hw.get("gpu_vendor") == "unknown") else "vulkan"
+                if is_mac:
+                    flavor = "metal" if ("arm" in arch.lower()) else "x64"
+                else:
+                    flavor = "cpu" if ("arm" in arch.lower() or hw.get("gpu_vendor") == "unknown") else "vulkan"
             req = urllib.request.Request(
                 self.API_URL,
-                headers={"Accept": "application/vnd.github+json", "User-Agent": "LocalAI/2.4"},
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "LocalAI/2.5"},
             )
             with urllib.request.urlopen(req, timeout=20.0) as resp:
                 rel = json.loads(resp.read().decode("utf-8"))
             tag = str(rel.get("tag_name") or "")
-            selected = self._pick_assets(rel.get("assets") or [], flavor, arch)
+            selected = self._pick_assets(rel.get("assets") or [], flavor, arch, target_os=sys.platform)
             if not selected:
-                raise RuntimeError(f"No compatible Windows llama.cpp asset found for {flavor}/{arch}.")
+                raise RuntimeError(f"No compatible llama.cpp asset found for {sys.platform}/{flavor}/{arch}.")
 
             self.bin_dir.mkdir(parents=True, exist_ok=True)
             total_assets = len(selected)
@@ -1168,14 +1309,14 @@ class LlamaRuntimeInstaller:
                     return
                 name = str(asset["name"])
                 url = str(asset["browser_download_url"])
-                zip_path = tmp_dir / name
+                arc_path = tmp_dir / name
                 with self._lock:
                     self._state.update({"release": tag, "current_file": f"Downloading {name} ({idx}/{total_assets})…"})
-                dl_req = urllib.request.Request(url, headers={"User-Agent": "LocalAI/2.4"})
+                dl_req = urllib.request.Request(url, headers={"User-Agent": "LocalAI/2.5"})
                 with urllib.request.urlopen(dl_req, timeout=60.0) as r:
                     total_bytes = int(r.headers.get("Content-Length") or asset.get("size") or 0)
                     downloaded = 0
-                    with open(zip_path, "wb") as out:
+                    with open(arc_path, "wb") as out:
                         while not self._cancel.is_set():
                             chunk = r.read(256 * 1024)
                             if not chunk:
@@ -1195,18 +1336,45 @@ class LlamaRuntimeInstaller:
                     return
                 with self._lock:
                     self._state.update({"current_file": f"Extracting {name}…", "percent": 94.0})
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    for member in zf.infolist():
-                        if member.is_dir():
-                            continue
-                        fname = Path(member.filename).name
-                        low = fname.lower()
-                        if low == "llama-server.exe" or low.endswith(".dll"):
-                            dest = self.bin_dir / fname
-                            with zf.open(member, "r") as src, open(dest, "wb") as dst:
-                                shutil.copyfileobj(src, dst)
-            if not (self.bin_dir / "llama-server.exe").is_file():
-                raise RuntimeError("llama-server.exe was not found in the downloaded archive.")
+                if name.lower().endswith(".zip"):
+                    with zipfile.ZipFile(arc_path, "r") as zf:
+                        for member in zf.infolist():
+                            if member.is_dir():
+                                continue
+                            fname = Path(member.filename).name
+                            low = fname.lower()
+                            keep = (
+                                (low == "llama-server" or low.endswith((".dylib", ".metal", ".metallib")))
+                                if is_mac
+                                else (low == "llama-server.exe" or low.endswith(".dll"))
+                            )
+                            if keep:
+                                dest = self.bin_dir / fname
+                                with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                                if is_mac and low == "llama-server":
+                                    os.chmod(dest, 0o755)
+                else:
+                    with tarfile.open(arc_path, "r:*") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile():
+                                continue
+                            fname = Path(member.name).name
+                            low = fname.lower()
+                            if low == "llama-server" or low.endswith((".dylib", ".metal", ".metallib")):
+                                dest = self.bin_dir / fname
+                                src = tf.extractfile(member)
+                                if src is not None:
+                                    with src, open(dest, "wb") as dst:
+                                        shutil.copyfileobj(src, dst)
+                                    if low == "llama-server":
+                                        os.chmod(dest, 0o755)
+            bin_dest = self.bin_dir / target_bin
+            if not bin_dest.is_file():
+                raise RuntimeError(f"{target_bin} was not found in the downloaded archive.")
+            if is_mac:
+                os.chmod(bin_dest, 0o755)
+                subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(self.bin_dir)], capture_output=True, check=False)
             with self._lock:
                 self._state.update({
                     "status": "completed", "current_file": f"Installed {tag} ({flavor})",
@@ -1381,11 +1549,13 @@ class RuntimeState:
         mmproj = self._find_matching_mmproj(mpath.parent, mpath.name)
         self.stop_llama_server()
 
+        hw = get_hardware_info()
+        ctx_size = "16384" if (sys.platform == "darwin" and int(hw.get("ram_gb") or 0) >= 16 and not cpu_only) else "8192"
         cmd = [
             bin_path, "-m", str(mpath),
             "--host", "127.0.0.1", "--port", "8080",
             "-ngl", "0" if cpu_only else "99",
-            "-c", "8192", "--flash-attn", "on",
+            "-c", ctx_size, "--flash-attn", "on", "--jinja",
         ]
         if mmproj is not None:
             cmd.extend(["--mmproj", str(mmproj)])
@@ -1419,6 +1589,19 @@ class RuntimeState:
                     err_out = log_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
                 except Exception:
                     pass
+                if "--jinja" in cmd and "jinja" in err_out.lower():
+                    cmd = [c for c in cmd if c != "--jinja"]
+                    log_file = open(log_path, "wb")
+                    try:
+                        with self._proc_lock:
+                            proc = subprocess.Popen(
+                                cmd, stdout=subprocess.DEVNULL, stderr=log_file, **_subprocess_kwargs(new_group=True)
+                            )
+                            self.llama_proc = proc
+                    finally:
+                        log_file.close()
+                    deadline = time.time() + wait_sec
+                    continue
                 with self._proc_lock:
                     self.llama_proc = None
                     self.active_gguf = None
@@ -1573,6 +1756,13 @@ def get_hardware_info() -> dict[str, Any]:
             else:
                 info["gpu_vendor"] = "apple"
                 info["recommended_backend"] = "metal"
+                info["is_apple_silicon"] = arch.lower() in ("arm64", "aarch64")
+                try:
+                    mem_res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2.0)
+                    if mem_res.returncode == 0 and mem_res.stdout.strip().isdigit():
+                        info["ram_gb"] = int(round(int(mem_res.stdout.strip()) / (1024**3)))
+                except Exception:
+                    pass
                 try:
                     res = subprocess.run(["system_profiler", "SPDisplaysDataType", "-json"], capture_output=True, text=True, timeout=5.0)
                     if res.returncode == 0:
@@ -1650,17 +1840,33 @@ def get_full_status(
                 except OSError:
                     pass
 
+    hw = get_hardware_info()
+    ram_gb = int(hw.get("ram_gb") or 0)
+
+    def _model_rec(mid: str) -> str:
+        if ram_gb <= 0:
+            return ""
+        if ram_gb <= 8:
+            return "Recommended for 8 GB" if mid in ("qwen3.5-2b", "qwen3.5-4b") else "Heavy for 8 GB"
+        if ram_gb <= 16:
+            return "Recommended for your Mac" if mid in ("qwen3.5-4b", "gemma-4-e4b") else ""
+        return "Recommended for your Mac" if mid in ("qwen3.5-9b", "gemma-4-e4b") else ""
+
     catalog_view = [
         {
             "id": e["id"], "name": e["name"], "size_label": e["size_label"],
             "description": e["description"],
+            "recommendation": _model_rec(e["id"]),
             "installed": all(f["filename"] in all_model_files for f in e["files"]),
         }
         for e in MODEL_CATALOG
     ]
 
+    lmstudio_up = _http_ok(f"{DEFAULT_LMSTUDIO_HOST}/v1/models", timeout=0.4)
+    mlx_up = _http_ok(f"{DEFAULT_MLX_HOST}/v1/models", timeout=0.4)
+
     return {
-        "hardware": get_hardware_info(),
+        "hardware": hw,
         "llama_server_running": llama_up,
         "llama_managed": runtime.is_managed_running(),
         "llama_bin": runtime.find_llama_server_bin() or "",
@@ -1673,6 +1879,10 @@ def get_full_status(
         "ollama_running": ollama_up,
         "ollama_models": ollama_models,
         "ollama_loaded": ollama_loaded,
+        "lmstudio_running": lmstudio_up,
+        "mlx_running": mlx_up,
+        "tool_groups": mac_tools.TOOL_GROUPS,
+        "native_bridge_active": bool(NATIVE_BRIDGE_URL),
         "docs_stats": store.get_stats(),
         "providers": pstore.list_providers(mask_keys=True),
         "provider_presets": cloud_client.PROVIDER_PRESETS,
@@ -2222,7 +2432,9 @@ def make_handler(
                 return
 
             if path == "/api/conversations":
-                self._send_json({"conversations": store.list_conversations()})
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = qs.get("q", [""])[0]
+                self._send_json({"conversations": store.list_conversations(query=q)})
                 return
 
             if path.startswith("/api/conversations/"):
@@ -2270,7 +2482,12 @@ def make_handler(
             if parsed.path.startswith("/api/conversations/"):
                 cid = parsed.path[len("/api/conversations/"):].strip("/")
                 body = self._read_json()
-                self._send_json({"ok": store.rename_conversation(cid, str(body.get("title", "")))})
+                ok = True
+                if "title" in body:
+                    ok = store.rename_conversation(cid, str(body.get("title", ""))) and ok
+                if "pinned" in body:
+                    ok = store.pin_conversation(cid, bool(body.get("pinned", False))) and ok
+                self._send_json({"ok": ok})
                 return
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -2439,6 +2656,70 @@ def make_handler(
                 self._send_json(store.create_conversation(str(b.get("title", "New Chat")), str(b.get("lang", "General"))))
                 return
 
+            if path == "/api/conversations/import":
+                b = self._read_json()
+                msgs = b.get("messages") or []
+                conv = store.import_conversation(str(b.get("title", "")), msgs if isinstance(msgs, list) else [])
+                self._send_json({"ok": True, "conversation": conv})
+                return
+
+            if path.startswith("/api/conversations/") and path.endswith("/truncate"):
+                cid = path[len("/api/conversations/"):-len("/truncate")].strip("/")
+                b = self._read_json()
+                ok = store.truncate_conversation(cid, int(b.get("keep_count", 0)))
+                self._send_json({"ok": ok})
+                return
+
+            if path == "/api/attachments/extract":
+                b = self._read_json()
+                fname = Path(str(b.get("filename", "file.txt"))).name
+                data_url = str(b.get("data_url", ""))
+                if not data_url:
+                    self._send_json({"ok": False, "error": "Missing file data"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                raw_bytes = base64.b64decode(data_url.split(",", 1)[-1])
+                tmp_dir = Path(tempfile.mkdtemp(prefix="localai-att-"))
+                try:
+                    fp = tmp_dir / fname
+                    fp.write_bytes(raw_bytes)
+                    txt = LocalStore._extract_text(fp).strip()
+                    if not txt:
+                        self._send_json({"ok": False, "error": f"No extractable text found in {fname}."})
+                        return
+                    clipped = txt[:24000]
+                    self._send_json({"ok": True, "filename": fname, "text": clipped, "char_count": len(clipped)})
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                return
+
+            if path == "/api/vision-ocr":
+                b = self._read_json()
+                data_url = str(b.get("image_data_url", "")).strip()
+                if not data_url:
+                    self._send_json({"ok": False, "error": "Missing image data"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if NATIVE_BRIDGE_URL:
+                    try:
+                        res = mac_tools._call_native_rpc(NATIVE_BRIDGE_URL, auth_token, "/native/vision-ocr", {"image_data_url": data_url}, timeout=15.0)
+                        self._send_json(res)
+                        return
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)})
+                        return
+                self._send_json({"ok": False, "error": "Apple Vision OCR is available inside the native macOS app."})
+                return
+
+            if path == "/api/tools/run":
+                b = self._read_json()
+                tname = str(b.get("name", "")).strip()
+                targs = b.get("arguments") if isinstance(b.get("arguments"), dict) else {}
+                res = mac_tools.execute_tool(
+                    tname, targs, store=store,
+                    native_bridge_url=NATIVE_BRIDGE_URL, auth_token=auth_token,
+                )
+                self._send_json(res)
+                return
+
             if path == "/api/models/download":
                 b = self._read_json()
                 ok, msg = downloader.start(str(b.get("model_id", "qwen3.5-4b")))
@@ -2562,8 +2843,11 @@ def make_handler(
             prompt = str(body.get("prompt", "")).strip()
             history = body.get("history") or []
             image_data_url = body.get("image_data_url") or ""
+            attachments = body.get("attachments") or []
             lang = str(body.get("lang", "General"))
             use_docs = bool(body.get("use_docs", False))
+            cfg = settings_store.get()
+            use_tools = bool(body.get("use_tools", cfg.get("mac_tools_enabled", True)))
             think = bool(body.get("think", False))
             backend = str(body.get("backend", "auto"))
             provider_id = str(body.get("provider_id", "")).strip()
@@ -2574,6 +2858,8 @@ def make_handler(
 
             if not prompt and image_data_url:
                 prompt = "Describe and transcribe this image."
+            if not prompt and attachments:
+                prompt = "Summarize and analyze the attached file(s)."
             if not prompt:
                 self._sse_event("error", {"error": "Empty prompt"})
                 self._sse_event("done", {})
@@ -2597,43 +2883,66 @@ def make_handler(
                     ]
                     self._sse_event("sources", sources_payload)
 
-            user_content = prompt
+            user_parts: list[str] = []
+            if attachments and isinstance(attachments, list):
+                for att in attachments[:5]:
+                    if isinstance(att, dict) and att.get("text"):
+                        aname = str(att.get("name") or "file")
+                        user_parts.append(f"[Attached file: {aname}]\n{str(att['text'])[:16000]}")
             if hits:
                 ctx = "\n\n---\n\n".join(
                     f"[{h['file_path']}:{h['start_line']}-{h['end_line']}]\n{h['content']}" for h in hits
                 )
-                user_content = (
-                    "Relevant excerpts from the user's local docs (cite path:lines when used):\n\n"
-                    f"{ctx}\n\nUser question:\n{prompt}"
+                user_parts.append(
+                    "Relevant excerpts from the user's local docs (cite path:lines when used):\n\n" + ctx
                 )
+            user_parts.append(prompt if not user_parts else f"User question:\n{prompt}")
+            user_content = "\n\n---\n\n".join(user_parts)
+
+            has_files = store.get_stats().get("file_count", 0) > 0
+            active_tools = (
+                mac_tools.get_active_tool_schemas(
+                    enabled_groups=cfg.get("enabled_tools"),
+                    has_native_bridge=bool(NATIVE_BRIDGE_URL),
+                    has_indexed_files=has_files,
+                )
+                if use_tools
+                else []
+            )
 
             sys_prompt = UNIVERSAL_SYSTEM_PROMPT
+            if active_tools:
+                sys_prompt = f"{sys_prompt}\n\n{mac_tools.build_tool_system_prompt(active_tools, include_xml_guide=False)}"
+
+            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+            for h in history[-8:]:
+                if h.get("role") in ("user", "assistant") and h.get("content"):
+                    messages.append({"role": h["role"], "content": h["content"]})
+            messages.append({"role": "user", "content": user_content})
+
             acc_content: list[str] = []
             acc_thinking: list[str] = []
             stats_out: dict[str, Any] = {}
             cancel_event = threading.Event()
+            max_tool_steps = 6
 
             try:
                 cloud_p = pstore.get_provider(provider_id) if provider_id else None
                 if cloud_p:
-                    msgs = [{"role": "system", "content": sys_prompt}]
-                    for h in history[-8:]:
-                        if h.get("role") in ("user", "assistant") and h.get("content"):
-                            msgs.append({"role": h["role"], "content": h["content"]})
-                    msgs.append({"role": "user", "content": user_content})
-                    for kind, val in cloud_client.chat_stream_cloud(
-                        cloud_p, msgs, image_data_url=image_data_url, cancel_event=cancel_event
-                    ):
-                        if cancel_event.is_set():
-                            break
-                        if kind == "thinking":
-                            acc_thinking.append(str(val))
-                            self._sse_event("thinking", {"text": str(val)}, cancel_event)
-                        elif kind == "content":
-                            acc_content.append(str(val))
-                            self._sse_event("content", {"text": str(val)}, cancel_event)
-                        elif kind == "stats":
-                            stats_out = dict(val)
+                    stats_out = self._run_agent_loop(
+                        mode="cloud",
+                        messages=messages,
+                        image_data_url=image_data_url,
+                        active_tools=active_tools,
+                        think=think,
+                        cpu_only=cpu_only,
+                        model=model,
+                        cloud_provider=cloud_p,
+                        acc_content=acc_content,
+                        acc_thinking=acc_thinking,
+                        cancel_event=cancel_event,
+                        max_steps=max_tool_steps,
+                    )
                 else:
                     runtime.begin_request()
                     try:
@@ -2643,24 +2952,32 @@ def make_handler(
                                 chosen = "llama-server"
                             elif _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.6):
                                 chosen = "ollama"
+                            elif _http_ok(f"{DEFAULT_LMSTUDIO_HOST}/v1/models", timeout=0.5):
+                                chosen = "lmstudio"
+                            elif _http_ok(f"{DEFAULT_MLX_HOST}/v1/models", timeout=0.5):
+                                chosen = "mlx"
                             else:
                                 raise RuntimeError(
                                     "No on-device engine is running. "
-                                    "Download a model in Settings or choose a Cloud provider."
+                                    "Install llama-server & download a model in Settings, or choose a Cloud provider."
                                 )
                         elif chosen == "llama-server":
                             runtime.ensure_llama_running(cpu_only=cpu_only)
 
-                        if chosen == "llama-server":
-                            stats_out = self._stream_llama_server(
-                                sys_prompt, history, user_content, image_data_url, think,
-                                acc_content, acc_thinking, cancel_event,
-                            )
-                        else:
-                            stats_out = self._stream_ollama(
-                                model, sys_prompt, history, user_content, image_data_url, think,
-                                cpu_only, acc_content, acc_thinking, cancel_event,
-                            )
+                        stats_out = self._run_agent_loop(
+                            mode=chosen,
+                            messages=messages,
+                            image_data_url=image_data_url,
+                            active_tools=active_tools,
+                            think=think,
+                            cpu_only=cpu_only,
+                            model=model,
+                            cloud_provider=None,
+                            acc_content=acc_content,
+                            acc_thinking=acc_thinking,
+                            cancel_event=cancel_event,
+                            max_steps=max_tool_steps,
+                        )
                     finally:
                         runtime.end_request()
 
@@ -2690,33 +3007,205 @@ def make_handler(
                 except Exception:
                     pass
 
-        def _stream_llama_server(
-            self, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
-            image_data_url: str, think: bool, acc_content: list[str], acc_thinking: list[str],
+        def _run_agent_loop(
+            self,
+            mode: str,
+            messages: list[dict[str, Any]],
+            image_data_url: str,
+            active_tools: list[dict[str, Any]],
+            think: bool,
+            cpu_only: bool,
+            model: str,
+            cloud_provider: dict[str, Any] | None,
+            acc_content: list[str],
+            acc_thinking: list[str],
             cancel_event: threading.Event,
+            max_steps: int = 6,
         ) -> dict[str, Any]:
-            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-            for h in history[-8:]:
-                if h.get("role") in ("user", "assistant") and h.get("content"):
-                    messages.append({"role": h["role"], "content": h["content"]})
-            if image_data_url:
-                messages.append({
-                    "role": "user",
-                    "content": [{"type": "text", "text": user_content}, {"type": "image_url", "image_url": {"url": image_data_url}}],
-                })
-            else:
-                messages.append({"role": "user", "content": user_content})
+            """Run 1..N model turns, automatically executing Mac/local tools and feeding results back until done."""
+            use_native_tools = bool(active_tools)
+            xml_fallback_mode = False
+            last_stats: dict[str, Any] = {}
+            cur_img = image_data_url
 
-            payload = {"messages": messages, "stream": True, "temperature": 0.2, "chat_template_kwargs": {"enable_thinking": think}}
+            for step in range(max_steps):
+                if cancel_event.is_set():
+                    break
+                turn_content: list[str] = []
+                turn_calls: list[dict[str, Any]] = []
+                tools_for_turn = active_tools if (use_native_tools and not xml_fallback_mode) else None
+
+                try:
+                    if mode == "cloud" and cloud_provider is not None:
+                        for kind, val in cloud_client.chat_stream_cloud(
+                            cloud_provider, messages, image_data_url=cur_img,
+                            cancel_event=cancel_event, tools=tools_for_turn,
+                        ):
+                            if cancel_event.is_set():
+                                break
+                            if kind == "thinking":
+                                acc_thinking.append(str(val))
+                                self._sse_event("thinking", {"text": str(val)}, cancel_event)
+                            elif kind == "content":
+                                turn_content.append(str(val))
+                                acc_content.append(str(val))
+                                self._sse_event("content", {"text": str(val)}, cancel_event)
+                            elif kind == "tool_calls":
+                                turn_calls = list(val)
+                            elif kind == "stats":
+                                last_stats = dict(val)
+                    elif mode in ("llama-server", "lmstudio", "mlx"):
+                        host = (
+                            DEFAULT_LMSTUDIO_HOST if mode == "lmstudio"
+                            else (DEFAULT_MLX_HOST if mode == "mlx" else DEFAULT_LLAMA_HOST)
+                        )
+                        label = "LM Studio" if mode == "lmstudio" else ("MLX" if mode == "mlx" else "On-Device")
+                        turn_calls, last_stats = self._stream_openai_local_turn(
+                            host, label, messages, cur_img, think, tools_for_turn,
+                            turn_content, acc_content, acc_thinking, cancel_event,
+                        )
+                    else:
+                        turn_calls, last_stats = self._stream_ollama_turn(
+                            model, messages, cur_img, think, cpu_only, tools_for_turn,
+                            turn_content, acc_content, acc_thinking, cancel_event,
+                        )
+                except RuntimeError as exc:
+                    err_low = str(exc).lower()
+                    # Graceful fallback if a model/endpoint does not accept OpenAI native `tools` JSON
+                    if tools_for_turn and not xml_fallback_mode and (
+                        "tool" in err_low or "400" in err_low or "jinja" in err_low or "function" in err_low
+                    ):
+                        xml_fallback_mode = True
+                        messages[0]["content"] = (
+                            f"{UNIVERSAL_SYSTEM_PROMPT}\n\n"
+                            f"{mac_tools.build_tool_system_prompt(active_tools, include_xml_guide=True)}"
+                        )
+                        continue
+                    raise
+
+                # Clear image after first turn so we don't re-upload big PNG on tool follow-up turns
+                cur_img = ""
+
+                # Check XML <tool_call> fallback if model emitted tool tags in text
+                full_turn_text = "".join(turn_content)
+                if not turn_calls and active_tools and "<tool_call>" in full_turn_text.lower():
+                    turn_calls = mac_tools.extract_xml_tool_calls(full_turn_text)
+
+                if not turn_calls or step == max_steps - 1:
+                    break
+
+                # Record assistant tool-call message
+                oa_calls = [
+                    {
+                        "id": str(tc.get("id") or f"call_{step}_{i}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(tc["name"]),
+                            "arguments": json.dumps(tc.get("arguments") or {}),
+                        },
+                    }
+                    for i, tc in enumerate(turn_calls)
+                ]
+                if xml_fallback_mode:
+                    messages.append({"role": "assistant", "content": full_turn_text})
+                else:
+                    messages.append({
+                        "role": "assistant",
+                        "content": mac_tools.strip_xml_tool_calls(full_turn_text),
+                        "tool_calls": oa_calls,
+                    })
+
+                # Execute each requested tool and stream live status pills to the UI
+                xml_results: list[str] = []
+                for tc, oa in zip(turn_calls, oa_calls):
+                    if cancel_event.is_set():
+                        break
+                    tname = str(tc["name"])
+                    targs = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+                    self._sse_event(
+                        "tool_start",
+                        {"name": tname, "label": mac_tools.friendly_tool_label(tname, targs), "arguments": targs},
+                        cancel_event,
+                    )
+                    res = mac_tools.execute_tool(
+                        tname, targs, store=store,
+                        native_bridge_url=NATIVE_BRIDGE_URL, auth_token=auth_token,
+                    )
+                    summary = str(res.get("summary") or (res.get("error") if not res.get("ok") else "Done"))
+                    self._sse_event(
+                        "tool_result",
+                        {"name": tname, "ok": bool(res.get("ok")), "summary": summary},
+                        cancel_event,
+                    )
+                    res_json = json.dumps(res, ensure_ascii=False)[:12000]
+                    if xml_fallback_mode:
+                        xml_results.append(f"<tool_result name=\"{tname}\">{res_json}</tool_result>")
+                    else:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": oa["id"],
+                            "content": res_json,
+                        })
+
+                if xml_fallback_mode and xml_results:
+                    messages.append({
+                        "role": "user",
+                        "content": "\n".join(xml_results) + "\nNow answer the user's request concisely using these results.",
+                    })
+
+            return last_stats
+
+        def _stream_openai_local_turn(
+            self, host: str, label: str, messages: list[dict[str, Any]], image_data_url: str,
+            think: bool, tools: list[dict[str, Any]] | None,
+            turn_content: list[str], acc_content: list[str], acc_thinking: list[str],
+            cancel_event: threading.Event,
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            formatted: list[dict[str, Any]] = []
+            last_user_idx = -1
+            for i, m in enumerate(messages):
+                if m.get("role") == "user":
+                    last_user_idx = i
+            for idx, m in enumerate(messages):
+                role = m.get("role", "user")
+                if role == "tool":
+                    formatted.append({"role": "tool", "tool_call_id": m.get("tool_call_id", "call_0"), "content": m.get("content", "")})
+                elif role == "assistant" and m.get("tool_calls"):
+                    formatted.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": m["tool_calls"]})
+                elif idx == last_user_idx and image_data_url:
+                    formatted.append({
+                        "role": "user",
+                        "content": [{"type": "text", "text": str(m.get("content", ""))}, {"type": "image_url", "image_url": {"url": image_data_url}}],
+                    })
+                else:
+                    formatted.append({"role": role, "content": str(m.get("content", ""))})
+
+            payload: dict[str, Any] = {
+                "messages": formatted,
+                "stream": True,
+                "temperature": 0.2,
+                "chat_template_kwargs": {"enable_thinking": think},
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+
             req = urllib.request.Request(
-                f"{DEFAULT_LLAMA_HOST}/v1/chat/completions",
+                f"{host}/v1/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
             )
             t0 = time.time()
             chunk_count = 0
             usage_tokens = 0
-            with urllib.request.urlopen(req, timeout=180.0) as resp:
+            oa_tool_calls: dict[int, dict[str, str]] = {}
+            try:
+                resp_ctx = urllib.request.urlopen(req, timeout=180.0)
+            except urllib.error.HTTPError as err:
+                err_body = err.read().decode("utf-8", errors="replace")[:400]
+                raise RuntimeError(f"{label} HTTP {err.code}: {err_body or err.reason}") from err
+
+            with resp_ctx as resp:
                 for raw in resp:
                     if cancel_event.is_set():
                         break
@@ -2741,36 +3230,80 @@ def make_handler(
                     content = delta.get("content")
                     if content:
                         chunk_count += 1
+                        turn_content.append(content)
                         acc_content.append(content)
                         self._sse_event("content", {"text": content}, cancel_event)
+                    for tc in (delta.get("tool_calls") or []):
+                        idx = int(tc.get("index") or 0)
+                        slot = oa_tool_calls.setdefault(idx, {"id": f"call_{idx}", "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            slot["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["arguments"] += str(fn["arguments"])
+
+            parsed_calls: list[dict[str, Any]] = []
+            for k in sorted(oa_tool_calls):
+                slot = oa_tool_calls[k]
+                if not slot["name"]:
+                    continue
+                try:
+                    aobj = json.loads(slot["arguments"]) if slot["arguments"] else {}
+                except Exception:
+                    aobj = {}
+                parsed_calls.append({"id": slot["id"], "name": slot["name"], "arguments": aobj if isinstance(aobj, dict) else {}})
+
             elapsed = max(0.05, time.time() - t0)
             tokens = usage_tokens or chunk_count
-            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tokens / elapsed, 1), "backend": "On-Device"}
+            return parsed_calls, {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tokens / elapsed, 1), "backend": label}
 
-        def _stream_ollama(
-            self, model: str, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
-            image_data_url: str, think: bool, cpu_only: bool, acc_content: list[str], acc_thinking: list[str],
+        def _stream_ollama_turn(
+            self, model: str, messages: list[dict[str, Any]], image_data_url: str,
+            think: bool, cpu_only: bool, tools: list[dict[str, Any]] | None,
+            turn_content: list[str], acc_content: list[str], acc_thinking: list[str],
             cancel_event: threading.Event,
-        ) -> dict[str, Any]:
-            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-            for h in history[-8:]:
-                if h.get("role") in ("user", "assistant") and h.get("content"):
-                    messages.append({"role": h["role"], "content": h["content"]})
-            user_msg: dict[str, Any] = {"role": "user", "content": user_content}
-            if image_data_url:
-                user_msg["images"] = [image_data_url.split(",", 1)[-1]]
-            messages.append(user_msg)
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            formatted: list[dict[str, Any]] = []
+            last_user_idx = -1
+            for i, m in enumerate(messages):
+                if m.get("role") == "user":
+                    last_user_idx = i
+            for idx, m in enumerate(messages):
+                role = m.get("role", "user")
+                if role == "tool":
+                    formatted.append({"role": "tool", "content": str(m.get("content", ""))})
+                elif role == "assistant" and m.get("tool_calls"):
+                    ol_tcs = []
+                    for tc in m["tool_calls"]:
+                        fn = tc.get("function") or {}
+                        raw_a = fn.get("arguments", "{}")
+                        try:
+                            parsed_a = json.loads(raw_a) if isinstance(raw_a, str) else raw_a
+                        except Exception:
+                            parsed_a = {}
+                        ol_tcs.append({"function": {"name": fn.get("name", ""), "arguments": parsed_a}})
+                    formatted.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": ol_tcs})
+                else:
+                    msg_obj: dict[str, Any] = {"role": role, "content": str(m.get("content", ""))}
+                    if idx == last_user_idx and image_data_url:
+                        msg_obj["images"] = [image_data_url.split(",", 1)[-1]]
+                    formatted.append(msg_obj)
+
             opts: dict[str, Any] = {"num_ctx": 8192}
             if cpu_only:
                 opts["num_gpu"] = 0
 
-            def _open(include_think: bool):
+            def _open(include_think: bool, include_tools: bool):
                 payload: dict[str, Any] = {
-                    "model": model, "messages": messages, "stream": True,
+                    "model": model, "messages": formatted, "stream": True,
                     "keep_alive": _ollama_keep_alive(settings_store), "options": opts,
                 }
                 if include_think:
                     payload["think"] = think
+                if include_tools and tools:
+                    payload["tools"] = tools
                 req = urllib.request.Request(
                     f"{DEFAULT_OLLAMA_HOST}/api/chat",
                     data=json.dumps(payload).encode("utf-8"),
@@ -2779,17 +3312,18 @@ def make_handler(
                 return urllib.request.urlopen(req, timeout=180.0)
 
             try:
-                resp_ctx = _open(include_think=True)
+                resp_ctx = _open(include_think=True, include_tools=bool(tools))
             except urllib.error.HTTPError as err:
-                body = err.read().decode("utf-8", errors="replace")
-                if err.code == 400 and "think" in body.lower():
-                    resp_ctx = _open(include_think=False)
+                body_err = err.read().decode("utf-8", errors="replace")
+                if err.code == 400 and "think" in body_err.lower():
+                    resp_ctx = _open(include_think=False, include_tools=bool(tools))
                 else:
-                    raise RuntimeError(f"Ollama HTTP {err.code}: {body or err.reason}") from err
+                    raise RuntimeError(f"Ollama HTTP {err.code}: {body_err or err.reason}") from err
 
             t0 = time.time()
             eval_count = 0
             eval_ns = 0
+            parsed_calls: list[dict[str, Any]] = []
             with resp_ctx as resp:
                 for raw in resp:
                     if cancel_event.is_set():
@@ -2805,8 +3339,26 @@ def make_handler(
                         acc_thinking.append(msg["thinking"])
                         self._sse_event("thinking", {"text": msg["thinking"]}, cancel_event)
                     if msg.get("content"):
+                        turn_content.append(msg["content"])
                         acc_content.append(msg["content"])
                         self._sse_event("content", {"text": msg["content"]}, cancel_event)
+                    if msg.get("tool_calls"):
+                        for idx_tc, tc in enumerate(msg["tool_calls"]):
+                            fn = tc.get("function") or {}
+                            nm = str(fn.get("name") or "")
+                            if not nm:
+                                continue
+                            ar = fn.get("arguments")
+                            if isinstance(ar, str):
+                                try:
+                                    ar = json.loads(ar)
+                                except Exception:
+                                    ar = {}
+                            parsed_calls.append({
+                                "id": f"ol_{idx_tc}_{nm}",
+                                "name": nm,
+                                "arguments": ar if isinstance(ar, dict) else {},
+                            })
                     if data.get("done"):
                         eval_count = int(data.get("eval_count") or 0)
                         eval_ns = int(data.get("eval_duration") or 0)
@@ -2815,7 +3367,7 @@ def make_handler(
             elapsed = max(0.05, time.time() - t0)
             tokens = eval_count or max(1, len("".join(acc_content + acc_thinking)) // 4)
             tps = (eval_count / (eval_ns / 1e9)) if (eval_count > 0 and eval_ns > 0) else (tokens / elapsed)
-            return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tps, 1), "backend": "On-Device (CPU)" if cpu_only else "On-Device"}
+            return parsed_calls, {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tps, 1), "backend": "On-Device (CPU)" if cpu_only else "On-Device"}
 
     return Handler
 

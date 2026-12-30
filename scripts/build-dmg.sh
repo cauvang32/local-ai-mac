@@ -26,6 +26,11 @@ SWIFT_FRAMEWORKS=(
   -framework AVFoundation
   -framework ScreenCaptureKit
   -framework PDFKit
+  -framework Vision
+  -framework EventKit
+  -framework Contacts
+  -framework CoreLocation
+  -framework IOKit
   -framework UserNotifications
   -framework ServiceManagement
   -framework UniformTypeIdentifiers
@@ -65,6 +70,7 @@ iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 echo "[3/5] Bundling backend, Cloud API client, UI, HUD, scripts, and Info.plist..."
 cp "$ROOT_DIR/backend.py" "$APP_DIR/Contents/Resources/backend.py"
 cp "$ROOT_DIR/cloud_client.py" "$APP_DIR/Contents/Resources/cloud_client.py"
+cp "$ROOT_DIR/mac_tools.py" "$APP_DIR/Contents/Resources/mac_tools.py"
 cp "$ROOT_DIR/ui.html" "$APP_DIR/Contents/Resources/ui.html"
 cp "$ROOT_DIR/hud.html" "$APP_DIR/Contents/Resources/hud.html"
 cp "$ROOT_DIR/download-qwen35-4b.sh" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
@@ -112,6 +118,20 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>Local AI uses Apple on-device Speech Recognition to transcribe voice prompts.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Local AI captures selected areas of your screen locally for OCR and visual assistance.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Local AI reads your upcoming schedule and creates events in Apple Calendar when you ask.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Local AI reads your upcoming schedule and creates events in Apple Calendar when you ask.</string>
+  <key>NSRemindersFullAccessUsageDescription</key>
+  <string>Local AI lists, creates, and completes tasks in Apple Reminders when you ask.</string>
+  <key>NSRemindersUsageDescription</key>
+  <string>Local AI lists, creates, and completes tasks in Apple Reminders when you ask.</string>
+  <key>NSContactsUsageDescription</key>
+  <string>Local AI looks up contacts when you ask to find someone's email or phone number.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Local AI optionally uses your city location to check local weather forecasts.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Local AI integrates with Apple Notes, Mail, Safari, and Finder when you ask it to search, read, or save items.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

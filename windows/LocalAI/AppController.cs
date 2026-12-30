@@ -325,6 +325,17 @@ public sealed class AppController : IDisposable
         });
     }
 
+    public void OpenConversationInMain(string convId)
+    {
+        HideHud();
+        ShowMainWindow();
+        RunOnMainWebView(() =>
+        {
+            string arg = JsonSerializer.Serialize(convId);
+            NativeBridge.CallJs(MainWin.WebView, $"window.openSavedConversation && window.openSavedConversation({arg});");
+        });
+    }
+
     public void ToggleAlwaysOnTop()
     {
         _isPinned = !_isPinned;

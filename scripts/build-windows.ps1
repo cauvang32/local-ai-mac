@@ -123,7 +123,7 @@ New-Item -ItemType Directory -Path $SitePackages -Force | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Failed to install pypdf into embedded Python" }
 
 Write-Host "[4/6] Copying shared backend, cloud client, UI, HUD, and license..."
-foreach ($f in @("backend.py", "cloud_client.py", "ui.html", "hud.html", "VERSION", "LICENSE")) {
+foreach ($f in @("backend.py", "cloud_client.py", "mac_tools.py", "ui.html", "hud.html", "VERSION", "LICENSE")) {
     Copy-Item (Join-Path $RootDir $f) (Join-Path $ResourcesDir $f) -Force
 }
 

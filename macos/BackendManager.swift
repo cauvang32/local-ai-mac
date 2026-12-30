@@ -5,6 +5,7 @@ import Darwin
 final class BackendManager {
     private(set) var port: Int = 11435
     let sessionToken: String
+    let nativeToolServer: NativeToolServer
     private var process: Process?
     private var watchdogPipe: Pipe?
     private var logHandle: FileHandle?
@@ -15,7 +16,9 @@ final class BackendManager {
     init() {
         var bytes = [UInt8](repeating: 0, count: 24)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        self.sessionToken = bytes.map { String(format: "%02x", $0) }.joined()
+        let tok = bytes.map { String(format: "%02x", $0) }.joined()
+        self.sessionToken = tok
+        self.nativeToolServer = NativeToolServer(token: tok)
         self.port = BackendManager.pickAvailablePort(preferred: 11435)
     }
 
@@ -50,13 +53,23 @@ final class BackendManager {
         return preferred
     }
 
-    private func findPythonExecutable() -> String {
-        let candidates = [
+    private func findPythonExecutable() -> String? {
+        let directCandidates = [
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
-            "/usr/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
         ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
+        if let found = directCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        // Only use /usr/bin/python3 if Xcode CLT or Xcode is installed (avoids macOS stub install prompt)
+        let cltPresent = FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
+            || FileManager.default.fileExists(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/python3")
+        if cltPresent && FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") {
+            return "/usr/bin/python3"
+        }
+        return nil
     }
 
     private func openBackendLogFile() -> FileHandle? {
@@ -88,8 +101,15 @@ final class BackendManager {
             return
         }
 
+        guard let pythonExe = findPythonExecutable() else {
+            lastError = "Python 3 not found. Install Homebrew Python (brew install python) or Xcode Command Line Tools (xcode-select --install), then click Retry."
+            return
+        }
+
+        nativeToolServer.start()
+
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: findPythonExecutable())
+        proc.executableURL = URL(fileURLWithPath: pythonExe)
         var args = [
             backendPath,
             "--port", "\(port)",
@@ -103,6 +123,9 @@ final class BackendManager {
         var env = ProcessInfo.processInfo.environment
         env["LOCALAI_TOKEN"] = sessionToken
         env["PYTHONUNBUFFERED"] = "1"
+        if !nativeToolServer.baseURLString.isEmpty {
+            env["LOCALAI_NATIVE_BRIDGE_URL"] = nativeToolServer.baseURLString
+        }
         proc.environment = env
 
         let pipe = Pipe()
@@ -123,6 +146,7 @@ final class BackendManager {
     }
 
     func stop() {
+        nativeToolServer.stop()
         // Closing stdin pipe immediately signals backend.py's watchdog thread
         if let pipe = watchdogPipe {
             try? pipe.fileHandleForWriting.close()
