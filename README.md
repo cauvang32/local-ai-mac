@@ -9,12 +9,12 @@ A clean, native, privacy-first AI app for **macOS** (Universal `arm64` + `x86_64
   - **Pick Window / Display (`⌘⇧D`)** via Apple's native Control Center `SCContentSharingPicker` — requires **zero permanent Screen Recording permission**.
   - Persistent local code-signing helper (`scripts/setup-dev-cert.sh`) keeps macOS TCC permissions intact across rebuilds.
 - **System-Wide Shortcuts:**
+  - `⌘⇧S` (`Win+Shift+S`) — Capture any screen area straight into the floating HUD with one-click OCR / Explain / Code / Table actions
   - `⌘⌥Space` — Quick Ask floating panel over any app (remembers dragged position, multi-monitor aware, non-activating over full-screen spaces)
-  - `⌘⇧S` — Capture Screen Area to Scan
-  - `⌘⇧D` — Pick Window or Display (no permission needed)
+  - `⌘⇧D` — Pick Window or Display into HUD (no Screen Recording permission needed)
   - `⌘⇧⌥O` — Scan any region of your screen directly to your clipboard
   - `⌘⇧⌥W` — Writing Tools (Proofread, Rewrite, Concise, Summarize, Translate, Explain)
-  - `⌘⇧⌥E` — Capture a region of your screen and ask about it
+  - `⌘⇧⌥E` — Capture a region of your screen and ask about it in the HUD
 - **Right-Click Services Everywhere:** Select text in Notes, Mail, Safari, Pages, or any editor → **Services → Local AI** to proofread, rewrite, shorten, translate, summarize, or explain. Right-click images, PDFs, or folders in Finder to scan or add to **My Files**.
 - **Voice Input & Automation:** Built-in Apple on-device Speech Recognition (`SFSpeechRecognizer`) by default, plus optional runtime detection of user-installed external CLIs (`whisper-cli` / `tinyasr-cli`) or Cloud Whisper (nothing extra linked or bundled—100% MIT). Includes Menu Bar mode, Login Item (`SMAppService`), and `localai://` URL actions for Apple Shortcuts.
 - **On-Device + Optional Cloud:** Works with local `llama-server` (Apple Silicon Metal, Intel, or NVIDIA/Metal) and Ollama with automatic GPU idle sleep, plus optional **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, Groq, or any OpenAI-compatible API**.

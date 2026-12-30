@@ -75,6 +75,20 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             app.hideHud(restorePreviousApp: false)
             app.showMainWindow()
 
+        case "openImageInScan":
+            let dataURL = (dict["image_data_url"] as? String) ?? ""
+            if !dataURL.isEmpty {
+                app.openImageInMainScan(dataURL: dataURL)
+            } else {
+                app.hideHud(restorePreviousApp: false)
+                app.showMainWindow()
+            }
+
+        case "setGlobalCmdShiftS":
+            let enabled = (dict["enabled"] as? Bool) ?? true
+            app.setGlobalCmdShiftSEnabled(enabled)
+            Self.resolveRequest(senderWV, reqId: reqId, payload: ["ok": true, "enabled": enabled])
+
         case "retryBackend":
             app.restartBackendAndReload()
 

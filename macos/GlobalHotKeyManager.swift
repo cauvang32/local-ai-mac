@@ -6,6 +6,7 @@ enum GlobalHotKeyAction: UInt32 {
     case headlessOCR = 2
     case writingTools = 3
     case visualIntelligence = 4
+    case hudScreenCapture = 5
 }
 
 final class GlobalHotKeyManager {
@@ -18,7 +19,7 @@ final class GlobalHotKeyManager {
         self.onTrigger = onTrigger
     }
 
-    func registerAll() {
+    func registerAll(includeCmdShiftS: Bool = true) {
         unregisterAll()
 
         var eventType = EventTypeSpec(
@@ -55,12 +56,16 @@ final class GlobalHotKeyManager {
             &eventHandler
         )
 
-        let specs: [(GlobalHotKeyAction, UInt32, UInt32)] = [
+        var specs: [(GlobalHotKeyAction, UInt32, UInt32)] = [
             (.quickHUD, UInt32(kVK_Space), UInt32(cmdKey | optionKey)),
             (.headlessOCR, UInt32(kVK_ANSI_O), UInt32(cmdKey | shiftKey | optionKey)),
             (.writingTools, UInt32(kVK_ANSI_W), UInt32(cmdKey | shiftKey | optionKey)),
             (.visualIntelligence, UInt32(kVK_ANSI_E), UInt32(cmdKey | shiftKey | optionKey)),
         ]
+        if includeCmdShiftS {
+            // Global ⌘⇧S (Win+Shift+S on Windows keyboards) -> Capture Screen to Floating HUD
+            specs.append((.hudScreenCapture, UInt32(kVK_ANSI_S), UInt32(cmdKey | shiftKey)))
+        }
         for (action, keyCode, mods) in specs {
             let hkID = EventHotKeyID(signature: GlobalHotKeyManager.signature, id: action.rawValue)
             var ref: EventHotKeyRef?

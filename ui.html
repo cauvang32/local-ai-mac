@@ -781,9 +781,16 @@
             </div>
             <div class="kv-row">
               <div>
+                <div><b>Global ⌘⇧S Screen Capture (Win+Shift+S)</b></div>
+                <div class="muted">Trigger floating HUD screen snip from any app using ⌘⇧S (Win+Shift+S on Windows keyboards).</div>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="globalCmdShiftSChk" checked onchange="toggleGlobalCmdShiftS()"><span class="mac-slider"></span><span>Enabled</span></label>
+            </div>
+            <div class="kv-row">
+              <div>
                 <div><b>Shortcuts &amp; Services</b></div>
                 <div class="muted">
-                  <code>⌘⌥Space</code> Quick Ask · <code>⌘⇧S</code> Capture Area · <code>⌘⇧D</code> Pick Window · <code>⌘⇧⌥O</code> Scan to Clipboard · <code>⌘⇧⌥W</code> Writing Tools · <code>⌘⇧⌥E</code> Ask About Screen<br>
+                  <code>⌘⇧S</code> Capture Screen to HUD · <code>⌘⌥Space</code> Quick Ask · <code>⌘⇧D</code> Pick Window · <code>⌘⇧⌥O</code> Scan to Clipboard · <code>⌘⇧⌥W</code> Writing Tools · <code>⌘⇧⌥E</code> Ask About Screen<br>
                   Right-click selected text or files → <b>Services → Local AI</b> · Apple Shortcuts: <code>localai://ask?q=…</code>
                 </div>
               </div>
@@ -1453,12 +1460,12 @@ function stepPdfPage(delta) {
   if (next !== ocrPdfPage) renderPdfPage(next);
 }
 
-window.onNativeCapturedScan = function(dataUrl) {
+window.onNativeCapturedScan = function(dataUrl, autoExtract = true) {
   switchTab("scan");
   ocrPdfDataUrl = "";
   document.getElementById("pdfNavBar").style.display = "none";
   setOcrImage(dataUrl);
-  runOcrPreset("Extract Text");
+  if (autoExtract) runOcrPreset("Extract Text");
 };
 
 async function snapMacScreen() {
@@ -1844,6 +1851,7 @@ async function refreshStatus() {
       document.getElementById("launchLoginChk").checked = !!cfg.launch_at_login;
     }
     document.getElementById("autoWakeChk").checked = cfg.auto_wake !== false;
+    document.getElementById("globalCmdShiftSChk").checked = cfg.global_cmd_shift_s !== false;
     if (document.activeElement !== document.getElementById("sleepAcInp")) {
       document.getElementById("sleepAcInp").value = cfg.idle_sleep_ac_min ?? 0;
     }
@@ -2022,6 +2030,18 @@ async function toggleLaunchLogin() {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled})
   }).then(x => x.json());
   toast(r.message || (r.ok ? "Updated" : "Failed"));
+}
+
+async function toggleGlobalCmdShiftS() {
+  const enabled = document.getElementById("globalCmdShiftSChk").checked;
+  await fetch("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({global_cmd_shift_s: enabled})
+  });
+  if (window.__LOCALAI_NATIVE__) {
+    await callNative("setGlobalCmdShiftS", {enabled});
+  }
+  toast(enabled ? "Global ⌘⇧S screen capture enabled" : "Global ⌘⇧S disabled (app-only)");
 }
 
 async function savePowerSettings() {

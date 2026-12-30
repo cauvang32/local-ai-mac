@@ -62,7 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotKeyManager = GlobalHotKeyManager { [weak self] action in
             self?.handleGlobalHotKey(action)
         }
-        hotKeyManager.registerAll()
+        let enableCmdShiftS = UserDefaults.standard.object(forKey: "LocalAIGlobalCmdShiftS") as? Bool ?? true
+        hotKeyManager.registerAll(includeCmdShiftS: enableCmdShiftS)
 
         serviceProvider = ServiceProvider(delegate: self)
         NSApplication.shared.servicesProvider = serviceProvider
@@ -331,8 +332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let items: [(String, Selector, String)] = [
             ("Quick Ask (⌘⌥Space)", #selector(toggleHud), "sparkles"),
-            ("Capture Area to Scan (⌘⇧S)", #selector(triggerQuickOcr), "viewfinder"),
-            ("Pick Window or Display…", #selector(triggerWindowPickerScan), "macwindow.on.rectangle"),
+            ("Capture Screen to HUD (⌘⇧S)", #selector(triggerQuickOcr), "viewfinder"),
+            ("Pick Window or Display to HUD (⌘⇧D)", #selector(triggerWindowPickerScan), "macwindow.on.rectangle"),
             ("Scan Screen to Clipboard (⌘⇧⌥O)", #selector(triggerHeadlessOcr), "doc.text.viewfinder"),
             ("Writing Tools (⌘⇧⌥W)", #selector(triggerWritingToolsHud), "wand.and.stars"),
             ("Ask About Screen (⌘⇧⌥E)", #selector(triggerVisualIntelligence), "eye"),
@@ -465,24 +466,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hudItem.keyEquivalentModifierMask = [.command, .option]
         hudItem.target = self
         capMenu.addItem(hudItem)
-        let areaItem = NSMenuItem(title: "Capture Screen Area", action: #selector(triggerQuickOcr), keyEquivalent: "S")
+        let areaItem = NSMenuItem(title: "Capture Screen to HUD", action: #selector(triggerQuickOcr), keyEquivalent: "s")
         areaItem.keyEquivalentModifierMask = [.command, .shift]
         areaItem.target = self
         capMenu.addItem(areaItem)
-        let pickerItem = NSMenuItem(title: "Pick Window or Display…", action: #selector(triggerWindowPickerScan), keyEquivalent: "D")
+        let pickerItem = NSMenuItem(title: "Pick Window or Display to HUD…", action: #selector(triggerWindowPickerScan), keyEquivalent: "d")
         pickerItem.keyEquivalentModifierMask = [.command, .shift]
         pickerItem.target = self
         capMenu.addItem(pickerItem)
         capMenu.addItem(NSMenuItem.separator())
-        let headlessItem = NSMenuItem(title: "Scan Screen to Clipboard", action: #selector(triggerHeadlessOcr), keyEquivalent: "O")
+        let headlessItem = NSMenuItem(title: "Scan Screen to Clipboard", action: #selector(triggerHeadlessOcr), keyEquivalent: "o")
         headlessItem.keyEquivalentModifierMask = [.command, .shift, .option]
         headlessItem.target = self
         capMenu.addItem(headlessItem)
-        let writingItem = NSMenuItem(title: "Writing Tools", action: #selector(triggerWritingToolsHud), keyEquivalent: "W")
+        let writingItem = NSMenuItem(title: "Writing Tools", action: #selector(triggerWritingToolsHud), keyEquivalent: "w")
         writingItem.keyEquivalentModifierMask = [.command, .shift, .option]
         writingItem.target = self
         capMenu.addItem(writingItem)
-        let visualItem = NSMenuItem(title: "Ask About Screen", action: #selector(triggerVisualIntelligence), keyEquivalent: "E")
+        let visualItem = NSMenuItem(title: "Ask About Screen", action: #selector(triggerVisualIntelligence), keyEquivalent: "e")
         visualItem.keyEquivalentModifierMask = [.command, .shift, .option]
         visualItem.target = self
         capMenu.addItem(visualItem)
@@ -591,6 +592,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func setGlobalCmdShiftSEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "LocalAIGlobalCmdShiftS")
+        hotKeyManager.registerAll(includeCmdShiftS: enabled)
+    }
+
+    func openImageInMainScan(dataURL: String) {
+        hideHud(restorePreviousApp: false)
+        showMainWindow()
+        runOnMainWebView {
+            NativeBridge.callJS(
+                self.mainWebView,
+                body: "window.onNativeCapturedScan && window.onNativeCapturedScan(url, false);",
+                arguments: ["url": dataURL]
+            )
+        }
+    }
+
     // MARK: - Actions & Native Screen Capture Flows
     private func handleGlobalHotKey(_ action: GlobalHotKeyAction) {
         switch action {
@@ -600,8 +618,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             triggerHeadlessOcr()
         case .writingTools:
             triggerWritingToolsHud()
-        case .visualIntelligence:
-            triggerVisualIntelligence()
+        case .visualIntelligence, .hudScreenCapture:
+            triggerQuickOcr()
         }
     }
 
@@ -659,21 +677,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self = self else { return }
             guard result.ok, !result.dataURL.isEmpty else {
                 if !result.cancelled && !result.error.isEmpty {
-                    self.showMainWindow()
-                    self.runOnMainWebView {
-                        NativeBridge.callJS(self.mainWebView, body: "window.toast && window.toast(msg);", arguments: ["msg": result.error])
-                    }
+                    self.sendNativeNotification(title: "Local AI Screen Capture", body: result.error)
                 }
                 return
             }
-            self.showMainWindow()
-            self.runOnMainWebView {
-                NativeBridge.callJS(
-                    self.mainWebView,
-                    body: "window.onNativeCapturedScan && window.onNativeCapturedScan(url);",
-                    arguments: ["url": result.dataURL]
-                )
-            }
+            self.openHud(payload: [
+                "mode": "visual",
+                "image_data_url": result.dataURL,
+                "image_label": "Screen capture",
+                "prompt": "",
+                "auto_run": false,
+            ])
         }
     }
 
@@ -681,14 +695,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         screenCapture.captureWithSystemPicker { [weak self] result in
             guard let self = self else { return }
             guard result.ok, !result.dataURL.isEmpty else { return }
-            self.showMainWindow()
-            self.runOnMainWebView {
-                NativeBridge.callJS(
-                    self.mainWebView,
-                    body: "window.onNativeCapturedScan && window.onNativeCapturedScan(url);",
-                    arguments: ["url": result.dataURL]
-                )
-            }
+            self.openHud(payload: [
+                "mode": "visual",
+                "image_data_url": result.dataURL,
+                "image_label": "Window / Display capture",
+                "prompt": "",
+                "auto_run": false,
+            ])
         }
     }
 

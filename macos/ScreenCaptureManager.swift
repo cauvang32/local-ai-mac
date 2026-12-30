@@ -17,6 +17,8 @@ private final class RegionSelectionView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
     }
@@ -344,6 +346,8 @@ final class ScreenCaptureManager: NSObject, SCContentSharingPickerObserver {
             return event
         }
 
+        // Activate briefly (while Local AI windows are hidden) so crosshair cursor & Esc work reliably from any app
+        NSApp.activate(ignoringOtherApps: true)
         NSCursor.crosshair.push()
         for screen in NSScreen.screens {
             let panel = RegionSelectionOverlayWindow(
@@ -370,6 +374,7 @@ final class ScreenCaptureManager: NSObject, SCContentSharingPickerObserver {
         let mouseScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         if let target = overlayWindows.first(where: { $0.screen == mouseScreen }) ?? overlayWindows.first {
             target.makeKeyAndOrderFront(nil)
+            target.makeFirstResponder(target.contentView)
         }
     }
 

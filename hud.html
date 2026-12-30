@@ -161,9 +161,20 @@
     <button class="pill" onclick="runTool('explain')">Explain</button>
   </div>
 
+  <div class="pills" id="visualPills" style="display:none">
+    <button class="pill" onclick="runVisualPreset('Extract Text')">Extract Text</button>
+    <button class="pill" onclick="runVisualPreset('Code')">Code</button>
+    <button class="pill" onclick="runVisualPreset('Table')">Table</button>
+    <button class="pill" onclick="runVisualPreset('Math')">Math</button>
+    <button class="pill" onclick="runVisualPreset('Explain')">Explain</button>
+    <button class="pill" onclick="runVisualPreset('Translate')">Translate</button>
+    <button class="pill" onclick="runVisualPreset('Summarize')">Summarize</button>
+  </div>
+
   <div class="thumb-row" id="thumbRow">
     <img id="thumbImg" alt="capture">
     <span class="muted" style="flex:1" id="thumbLabel">Screen capture</span>
+    <button class="btn ghost" onclick="openInScan()">Open in Scan</button>
     <button class="btn ghost" onclick="clearImage()">Remove</button>
   </div>
 
@@ -388,13 +399,32 @@ async function loadEngines() {
   } catch {}
 }
 
+const VISUAL_PRESETS = {
+  "Extract Text": "Transcribe all visible text from this image accurately, preserving layout and paragraph breaks. Output only the extracted text.",
+  "Code": "Extract all source code or terminal text from this image accurately. Preserve indentation and wrap it in a fenced code block.",
+  "Table": "Convert the content of this image into clean GitHub-flavored Markdown. Reconstruct any tables accurately.",
+  "Math": "Transcribe all text and mathematical formulas from this image accurately using LaTeX ($...$ or $$...$$).",
+  "Explain": "Explain clearly what is shown in this image and highlight any issues or next steps.",
+  "Translate": "Extract the text from this image and translate it cleanly and naturally into English (or the requested language).",
+  "Summarize": "Read this image and summarize the key points clearly in bullet points."
+};
+
 function setImage(url, label) {
   imageDataUrl = url || "";
   document.getElementById("thumbImg").src = imageDataUrl;
   document.getElementById("thumbLabel").textContent = label || "Screen capture";
   document.getElementById("thumbRow").style.display = imageDataUrl ? "flex" : "none";
+  document.getElementById("visualPills").style.display = imageDataUrl ? "flex" : "none";
 }
 function clearImage() { setImage("", ""); }
+function openInScan() {
+  if (!imageDataUrl) { openFull(); return; }
+  postSwift({action: "openImageInScan", image_data_url: imageDataUrl});
+}
+function runVisualPreset(name) {
+  if (!imageDataUrl) return;
+  execute(VISUAL_PRESETS[name] || VISUAL_PRESETS["Extract Text"], false, document.getElementById("engineSel").value);
+}
 
 async function snapScreen() {
   const r = window.__LOCALAI_NATIVE__
@@ -468,6 +498,8 @@ window.hudLoad = function(payload) {
   inp.value = (payload && payload.prompt) || "";
   if (mode === "writing" && contextText) {
     document.getElementById("outBox").innerHTML = `<span class="muted">Selection loaded (${contextText.length} characters). Choose a tool above or type an instruction.</span>`;
+  } else if (imageDataUrl && !inp.value) {
+    document.getElementById("outBox").innerHTML = `<span class="muted">Screen captured. Choose a quick action above or ask anything about it.</span>`;
   } else if (!inp.value) {
     document.getElementById("outBox").innerHTML = `<span class="muted">Ready. Press Esc to dismiss.</span>`;
   }

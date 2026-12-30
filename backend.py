@@ -165,6 +165,7 @@ class SettingsStore:
             "idle_sleep_ac_min": 0,
             "idle_sleep_batt_min": 15,
             "auto_wake": True,
+            "global_cmd_shift_s": True,
             "default_engine": "local",
             "default_gguf_path": "",
             "default_ollama_model": "",
@@ -187,7 +188,7 @@ class SettingsStore:
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         cur = self.get()
         allowed = (
-            "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "default_engine",
+            "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "global_cmd_shift_s", "default_engine",
             "default_gguf_path", "default_ollama_model", "voice_engine", "voice_language",
             "whisper_model_path", "tinyasr_cmd",
         )
