@@ -96,6 +96,9 @@ Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"
 Filename: "{app}\LocalAI.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
 function HasWebView2Key(RootKey: Integer; const SubKey: String): Boolean;
 var
   Ver: String;
@@ -104,12 +107,10 @@ begin
 end;
 
 function NeedsWebView2(): Boolean;
-const
-  ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 begin
   Result := not (
-    HasWebView2Key(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + ClientGuid) or
-    HasWebView2Key(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + ClientGuid) or
-    HasWebView2Key(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\' + ClientGuid)
+    HasWebView2Key(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid) or
+    HasWebView2Key(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid) or
+    HasWebView2Key(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid)
   );
 end;
