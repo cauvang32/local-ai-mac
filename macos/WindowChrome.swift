@@ -1,5 +1,5 @@
 import Cocoa
-import WebKit
+import SwiftUI
 
 // MARK: - Native Draggable Strip View (Supports Window Drag + macOS Double-Click Titlebar Action)
 final class WindowDragStripView: NSView {
@@ -25,174 +25,6 @@ final class HUDPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-// MARK: - Native AppKit Header for Quick Ask HUD (100% Native Dragging + Controls)
-final class HUDHeaderView: NSView {
-    let dragBackdrop = WindowDragStripView()
-    let enginePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let docsCheck = NSButton(checkboxWithTitle: "My Files", target: nil, action: nil)
-    let openAppButton = NSButton(frame: .zero)
-    let closeButton = NSButton(frame: .zero)
-
-    var onEngineSelected: ((String) -> Void)?
-    var onDocsToggled: ((Bool) -> Void)?
-    var onOpenMainApp: (() -> Void)?
-    var onClose: (() -> Void)?
-
-    private var engineIDs: [String] = [""]
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setup()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setup()
-    }
-
-    override var mouseDownCanMoveWindow: Bool { true }
-
-    private func setup() {
-        translatesAutoresizingMaskIntoConstraints = false
-
-        dragBackdrop.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(dragBackdrop)
-
-        enginePopup.translatesAutoresizingMaskIntoConstraints = false
-        enginePopup.controlSize = .small
-        enginePopup.font = .systemFont(ofSize: 12, weight: .medium)
-        enginePopup.bezelStyle = .rounded
-        enginePopup.addItem(withTitle: "On-Device")
-        enginePopup.target = self
-        enginePopup.action = #selector(engineChanged)
-        enginePopup.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-
-        docsCheck.translatesAutoresizingMaskIntoConstraints = false
-        docsCheck.controlSize = .small
-        docsCheck.font = .systemFont(ofSize: 12)
-        docsCheck.isHidden = true
-        docsCheck.target = self
-        docsCheck.action = #selector(docsChanged)
-
-        openAppButton.translatesAutoresizingMaskIntoConstraints = false
-        openAppButton.title = "Open App"
-        openAppButton.bezelStyle = .recessed
-        openAppButton.isBordered = false
-        openAppButton.controlSize = .small
-        openAppButton.font = .systemFont(ofSize: 12, weight: .medium)
-        openAppButton.contentTintColor = .secondaryLabelColor
-        openAppButton.target = self
-        openAppButton.action = #selector(openAppClicked)
-        if let img = NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Open App") {
-            openAppButton.image = img
-            openAppButton.imagePosition = .imageLeading
-        }
-
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.isBordered = false
-        closeButton.bezelStyle = .regularSquare
-        closeButton.toolTip = "Close (Esc)"
-        closeButton.target = self
-        closeButton.action = #selector(closeClicked)
-        if let img = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-            closeButton.image = img.withSymbolConfiguration(cfg)
-            closeButton.contentTintColor = .tertiaryLabelColor
-        } else {
-            closeButton.title = "✕"
-        }
-
-        // Subtle drag pill indicator in center
-        let grip = NSView()
-        grip.translatesAutoresizingMaskIntoConstraints = false
-        grip.wantsLayer = true
-        grip.layer?.backgroundColor = NSColor.tertiaryLabelColor.withAlphaComponent(0.35).cgColor
-        grip.layer?.cornerRadius = 2.0
-
-        let divider = NSBox()
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.boxType = .separator
-
-        addSubview(grip)
-        addSubview(enginePopup)
-        addSubview(docsCheck)
-        addSubview(openAppButton)
-        addSubview(closeButton)
-        addSubview(divider)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 42),
-
-            dragBackdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
-            dragBackdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
-            dragBackdrop.topAnchor.constraint(equalTo: topAnchor),
-            dragBackdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            grip.centerXAnchor.constraint(equalTo: centerXAnchor),
-            grip.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            grip.widthAnchor.constraint(equalToConstant: 36),
-            grip.heightAnchor.constraint(equalToConstant: 4),
-
-            enginePopup.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            enginePopup.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
-            enginePopup.widthAnchor.constraint(lessThanOrEqualToConstant: 210),
-
-            docsCheck.leadingAnchor.constraint(equalTo: enginePopup.trailingAnchor, constant: 10),
-            docsCheck.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
-
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
-            closeButton.widthAnchor.constraint(equalToConstant: 24),
-            closeButton.heightAnchor.constraint(equalToConstant: 24),
-
-            openAppButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -8),
-            openAppButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
-
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            divider.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-    }
-
-    func updateEngines(_ providers: [(id: String, name: String)], selectedID: String) {
-        enginePopup.removeAllItems()
-        engineIDs = [""]
-        enginePopup.addItem(withTitle: "On-Device")
-        for p in providers {
-            engineIDs.append(p.id)
-            enginePopup.addItem(withTitle: "Cloud · \(p.name)")
-        }
-        if let idx = engineIDs.firstIndex(of: selectedID) {
-            enginePopup.selectItem(at: idx)
-        } else {
-            enginePopup.selectItem(at: 0)
-        }
-    }
-
-    func updateDocs(visible: Bool, checked: Bool) {
-        docsCheck.isHidden = !visible
-        docsCheck.state = checked ? .on : .off
-    }
-
-    @objc private func engineChanged() {
-        let idx = enginePopup.indexOfSelectedItem
-        let id = (idx >= 0 && idx < engineIDs.count) ? engineIDs[idx] : ""
-        onEngineSelected?(id)
-    }
-
-    @objc private func docsChanged() {
-        onDocsToggled?(docsCheck.state == .on)
-    }
-
-    @objc private func openAppClicked() {
-        onOpenMainApp?()
-    }
-
-    @objc private func closeClicked() {
-        onClose?()
-    }
-}
-
 // MARK: - Main Window Native Toolbar Delegate
 extension NSToolbarItem.Identifier {
     static let sidebarToggle = NSToolbarItem.Identifier("dev.quocanh.localai.sidebarToggle")
@@ -204,7 +36,7 @@ extension NSToolbarItem.Identifier {
 
 final class MainToolbarController: NSObject, NSToolbarDelegate {
     let toolbar: NSToolbar
-    let enginePopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 170, height: 26), pullsDown: false)
+    let enginePopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 180, height: 26), pullsDown: false)
     private var pinButton: NSButton?
     private var engineIDs: [String] = [""]
 
@@ -227,7 +59,7 @@ final class MainToolbarController: NSObject, NSToolbarDelegate {
         enginePopup.action = #selector(engineSelectionChanged)
     }
 
-    func updateEngines(_ providers: [(id: String, name: String)], selectedID: String) {
+    func updateEngines(_ providers: [CloudProvider], selectedID: String) {
         enginePopup.removeAllItems()
         engineIDs = [""]
         enginePopup.addItem(withTitle: "On-Device")
@@ -253,7 +85,9 @@ final class MainToolbarController: NSObject, NSToolbarDelegate {
     @objc private func engineSelectionChanged() {
         let idx = enginePopup.indexOfSelectedItem
         let id = (idx >= 0 && idx < engineIDs.count) ? engineIDs[idx] : ""
-        appDelegate?.mainEngineSelectedFromToolbar(providerID: id)
+        Task { @MainActor in
+            AppState.shared.chatProviderID = id
+        }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -347,10 +181,11 @@ final class MainToolbarController: NSObject, NSToolbarDelegate {
     }
 }
 
-// MARK: - Window & Backdrop Factory Helpers
+// MARK: - Pure SwiftUI + AppKit Window & Liquid Glass Factory
 enum WindowChromeBuilder {
-    static func makeMainWindow(delegate: AppDelegate, webView: WKWebView) -> (NSWindow, MainToolbarController) {
-        let rect = NSRect(x: 0, y: 0, width: 1120, height: 760)
+    @MainActor
+    static func makeMainWindow(delegate: AppDelegate, state: AppState) -> (NSWindow, MainToolbarController) {
+        let rect = NSRect(x: 0, y: 0, width: 1140, height: 760)
         let window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -380,8 +215,9 @@ enum WindowChromeBuilder {
         backdrop.state = .followsWindowActiveState
         rootView.addSubview(backdrop)
 
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        rootView.addSubview(webView)
+        let hosting = NSHostingView(rootView: MainAppView(state: state))
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(hosting)
         window.contentView = rootView
 
         NSLayoutConstraint.activate([
@@ -391,21 +227,19 @@ enum WindowChromeBuilder {
             backdrop.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
         ])
 
-        // Anchor WKWebView strictly BELOW the native NSToolbar via contentLayoutGuide
-        // so AppKit handles 100% of titlebar dragging, double-click zoom, tiling, and Tahoe Liquid Glass!
         if let layoutGuide = window.contentLayoutGuide as? NSLayoutGuide {
             NSLayoutConstraint.activate([
-                webView.leadingAnchor.constraint(equalTo: layoutGuide.leadingAnchor),
-                webView.trailingAnchor.constraint(equalTo: layoutGuide.trailingAnchor),
-                webView.topAnchor.constraint(equalTo: layoutGuide.topAnchor),
-                webView.bottomAnchor.constraint(equalTo: layoutGuide.bottomAnchor),
+                hosting.leadingAnchor.constraint(equalTo: layoutGuide.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: layoutGuide.trailingAnchor),
+                hosting.topAnchor.constraint(equalTo: layoutGuide.topAnchor),
+                hosting.bottomAnchor.constraint(equalTo: layoutGuide.bottomAnchor),
             ])
         } else {
             NSLayoutConstraint.activate([
-                webView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-                webView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-                webView.topAnchor.constraint(equalTo: rootView.topAnchor),
-                webView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+                hosting.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                hosting.topAnchor.constraint(equalTo: rootView.topAnchor),
+                hosting.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             ])
         }
 
@@ -416,8 +250,9 @@ enum WindowChromeBuilder {
         return (window, toolbarController)
     }
 
-    static func makeHudPanel(delegate: AppDelegate, webView: WKWebView) -> (HUDPanel, HUDHeaderView) {
-        let rect = NSRect(x: 0, y: 0, width: 680, height: 470)
+    @MainActor
+    static func makeHudPanel(delegate: AppDelegate, state: AppState) -> HUDPanel {
+        let rect = NSRect(x: 0, y: 0, width: 660, height: 460)
         let panel = HUDPanel(
             contentRect: rect,
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
@@ -442,35 +277,17 @@ enum WindowChromeBuilder {
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.delegate = delegate
 
-        let innerContent = NSView(frame: rect)
-        innerContent.translatesAutoresizingMaskIntoConstraints = false
-
-        let header = HUDHeaderView(frame: .zero)
-        webView.translatesAutoresizingMaskIntoConstraints = false
-
-        innerContent.addSubview(header)
-        innerContent.addSubview(webView)
-
-        NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: innerContent.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: innerContent.trailingAnchor),
-            header.topAnchor.constraint(equalTo: innerContent.topAnchor),
-
-            webView.leadingAnchor.constraint(equalTo: innerContent.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: innerContent.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: header.bottomAnchor),
-            webView.bottomAnchor.constraint(equalTo: innerContent.bottomAnchor),
-        ])
+        let hosting = NSHostingView(rootView: HUDView(state: state))
+        hosting.autoresizingMask = [.width, .height]
+        hosting.frame = rect
 
         if #available(macOS 26.0, *) {
-            // Proper macOS 26 Tahoe Liquid Glass usage: assign contentView directly
+            // Native macOS 26 Tahoe Liquid Glass HUD
             let glass = NSGlassEffectView(frame: rect)
             glass.autoresizingMask = [.width, .height]
             glass.style = .regular
             glass.cornerRadius = 18.0
-            innerContent.autoresizingMask = [.width, .height]
-            innerContent.translatesAutoresizingMaskIntoConstraints = true
-            glass.contentView = innerContent
+            glass.contentView = hosting
             panel.contentView = glass
         } else {
             let effect = NSVisualEffectView(frame: rect)
@@ -481,17 +298,35 @@ enum WindowChromeBuilder {
             effect.wantsLayer = true
             effect.layer?.cornerRadius = 16.0
             effect.layer?.masksToBounds = true
-            effect.addSubview(innerContent)
+            hosting.translatesAutoresizingMaskIntoConstraints = false
+            effect.addSubview(hosting)
             NSLayoutConstraint.activate([
-                innerContent.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-                innerContent.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-                innerContent.topAnchor.constraint(equalTo: effect.topAnchor),
-                innerContent.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+                hosting.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+                hosting.topAnchor.constraint(equalTo: effect.topAnchor),
+                hosting.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
             ])
             panel.contentView = effect
         }
 
         panel.setFrameAutosaveName("LocalAIHUDPanel")
-        return (panel, header)
+        return panel
+    }
+
+    @MainActor
+    static func makeSettingsWindow(delegate: AppDelegate, state: AppState) -> NSWindow {
+        let rect = NSRect(x: 0, y: 0, width: 760, height: 610)
+        let win = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Local AI Settings"
+        win.isReleasedWhenClosed = false
+        win.delegate = delegate
+        win.contentView = NSHostingView(rootView: SettingsView(state: state))
+        win.center()
+        return win
     }
 }

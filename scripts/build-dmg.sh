@@ -20,7 +20,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR" 
 echo "[1/5] Cross-compiling macos/*.swift (x86_64 + arm64)..."
 SWIFT_FRAMEWORKS=(
   -framework Cocoa
-  -framework WebKit
+  -framework SwiftUI
+  -framework Combine
+  -framework Security
   -framework Carbon
   -framework Speech
   -framework AVFoundation
@@ -34,6 +36,7 @@ SWIFT_FRAMEWORKS=(
   -framework UserNotifications
   -framework ServiceManagement
   -framework UniformTypeIdentifiers
+  -lsqlite3
 )
 SWIFT_SOURCES=("$ROOT_DIR"/macos/*.swift)
 
@@ -67,15 +70,10 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-echo "[3/5] Bundling backend, Cloud API client, UI, HUD, scripts, and Info.plist..."
-cp "$ROOT_DIR/backend.py" "$APP_DIR/Contents/Resources/backend.py"
-cp "$ROOT_DIR/cloud_client.py" "$APP_DIR/Contents/Resources/cloud_client.py"
-cp "$ROOT_DIR/mac_tools.py" "$APP_DIR/Contents/Resources/mac_tools.py"
-cp "$ROOT_DIR/ui.html" "$APP_DIR/Contents/Resources/ui.html"
-cp "$ROOT_DIR/hud.html" "$APP_DIR/Contents/Resources/hud.html"
+echo "[3/5] Bundling pure-Swift resources and Info.plist (zero Python / zero WebKit)..."
 cp "$ROOT_DIR/download-qwen35-4b.sh" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
 cp "$ROOT_DIR/VERSION" "$APP_DIR/Contents/Resources/VERSION"
-chmod +x "$APP_DIR/Contents/Resources/backend.py" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
+chmod +x "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -131,7 +129,23 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSLocationWhenInUseUsageDescription</key>
   <string>Local AI optionally uses your city location to check local weather forecasts.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Local AI integrates with Apple Notes, Mail, Safari, and Finder when you ask it to search, read, or save items.</string>
+  <string>Local AI integrates with Apple Music, Google Chrome, Safari, Apple Messages, Apple Notes, Apple Mail, and Finder when you ask it to inspect or control items.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Documents &amp; Images</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.image</string>
+        <string>com.adobe.pdf</string>
+        <string>public.plain-text</string>
+        <string>net.daringfireball.markdown</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

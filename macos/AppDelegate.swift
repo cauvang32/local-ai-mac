@@ -1,88 +1,71 @@
 import Cocoa
-import WebKit
+import SwiftUI
+import Combine
 import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let backend = BackendManager()
     let screenCapture = ScreenCaptureManager()
     private(set) var voiceManager: VoiceInputManager!
     private var hotKeyManager: GlobalHotKeyManager!
-    private var nativeBridge: NativeBridge!
     private var serviceProvider: ServiceProvider!
 
     var mainWindow: NSWindow!
-    var mainWebView: WKWebView!
     var mainToolbar: MainToolbarController?
-
     var hudPanel: HUDPanel!
-    var hudWebView: WKWebView!
-    var hudHeader: HUDHeaderView?
+    var settingsWindow: NSWindow?
 
     private var statusItem: NSStatusItem!
+    private var statusPopover: NSPopover!
+    private var statusMenu: NSMenu!
     private var statusEngineItem: NSMenuItem!
     private var statusPinMenuItem: NSMenuItem!
     private var viewPinMenuItem: NSMenuItem!
     private var isPinned = false
 
-    private var mainLoaded = false
-    private var hudLoaded = false
-    private var pendingMainJS: [() -> Void] = []
-    private var pendingHudPayload: [String: Any]?
     private var previousFrontApp: NSRunningApplication?
-    private var accentObserver: NSObjectProtocol?
+    private var cancellables: Set<AnyCancellable> = []
 
     // MARK: - Application Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
         let startHidden = CommandLine.arguments.contains("--background")
 
-        nativeBridge = NativeBridge(appDelegate: self)
-        voiceManager = VoiceInputManager(
-            backend: backend,
-            onTranscript: { webView, text, isFinal in
-                NativeBridge.callJS(
-                    webView,
-                    body: "window.onVoiceTranscript && window.onVoiceTranscript(text, isFinal);",
-                    arguments: ["text": text, "isFinal": isFinal]
-                )
-            },
-            onError: { webView, message in
-                NativeBridge.callJS(
-                    webView,
-                    body: "window.onVoiceError && window.onVoiceError(msg);",
-                    arguments: ["msg": message]
-                )
+        Task { @MainActor in
+            let state = AppState.shared
+            state.appDelegate = self
+
+            self.voiceManager = VoiceInputManager(
+                onTranscript: { text, isFinal in
+                    Task { @MainActor in AppState.shared.handleVoiceTranscript(text, isFinal: isFinal) }
+                },
+                onError: { msg in
+                    Task { @MainActor in AppState.shared.handleVoiceError(msg) }
+                }
+            )
+
+            self.setupMenus()
+            self.setupStatusBar(state: state)
+            self.setupWindows(state: state, showMainImmediately: !startHidden)
+            self.bindToolbarSync(state: state)
+
+            self.hotKeyManager = GlobalHotKeyManager { [weak self] action in
+                self?.handleGlobalHotKey(action)
             }
-        )
+            self.hotKeyManager.registerAll(includeCmdShiftS: state.settings.globalCmdShiftS)
 
-        setupMenus()
-        setupStatusBar()
-        setupWindows(showMainImmediately: !startHidden)
-        observeSystemAccentColor()
+            self.serviceProvider = ServiceProvider(delegate: self)
+            NSApplication.shared.servicesProvider = self.serviceProvider
+            NSUpdateDynamicServices()
 
-        hotKeyManager = GlobalHotKeyManager { [weak self] action in
-            self?.handleGlobalHotKey(action)
+            if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil {
+                _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            }
         }
-        let enableCmdShiftS = UserDefaults.standard.object(forKey: "LocalAIGlobalCmdShiftS") as? Bool ?? true
-        hotKeyManager.registerAll(includeCmdShiftS: enableCmdShiftS)
-
-        serviceProvider = ServiceProvider(delegate: self)
-        NSApplication.shared.servicesProvider = serviceProvider
-        NSUpdateDynamicServices()
-
-        if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil {
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        }
-
-        startBackendAndLoad()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let obs = accentObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        voiceManager.stopAll()
-        hotKeyManager.unregisterAll()
-        backend.stop()
+        voiceManager?.stopAll()
+        hotKeyManager?.unregisterAll()
+        LlamaEngineManager.shared.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -90,9 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            showMainWindow()
-        }
+        if !flag { showMainWindow() }
         return true
     }
 
@@ -103,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem(title: "Capture Screen Area", action: #selector(triggerQuickOcr), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Pick Window or Display…", action: #selector(triggerWindowPickerScan), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ""))
         return menu
     }
 
@@ -117,26 +98,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
-    func windowDidBecomeKey(_ notification: Notification) {
-        guard let win = notification.object as? NSWindow else { return }
-        if win == mainWindow {
-            NativeBridge.callJS(mainWebView, body: "document.body.classList.remove('window-inactive');")
-        } else if win == hudPanel {
-            NativeBridge.callJS(hudWebView, body: "document.body.classList.remove('window-inactive');")
-        }
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        guard let win = notification.object as? NSWindow else { return }
-        if win == mainWindow {
-            NativeBridge.callJS(mainWebView, body: "document.body.classList.add('window-inactive');")
-        } else if win == hudPanel {
-            NativeBridge.callJS(hudWebView, body: "document.body.classList.add('window-inactive');")
-        }
-    }
-
-    // MARK: - localai:// URL Scheme (Apple Shortcuts, Spotlight, CLI)
+    // MARK: - localai:// URL Scheme & Dock / Finder Dropped Files
     func application(_ application: NSApplication, open urls: [URL]) {
+        let fileURLs = urls.filter { $0.isFileURL }
+        if !fileURLs.isEmpty {
+            Task { @MainActor in self.handleDroppedFiles(fileURLs) }
+            return
+        }
         guard let url = urls.first, url.scheme?.lowercased() == "localai" else { return }
         let host = (url.host ?? "").lowercased()
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -149,151 +117,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             triggerHeadlessOcr()
         case "writing-tools":
             triggerWritingToolsHud()
-        case "visual":
-            triggerVisualIntelligence()
-        case "scan":
+        case "visual", "scan":
             triggerQuickOcr()
         case "docs", "settings":
-            openSettingsTab()
+            openSettingsWindow()
         default:
             openHud(payload: ["mode": "ask", "prompt": q, "auto_run": !q.isEmpty])
         }
     }
 
-    // MARK: - Window Setup & Backend Boot
-    private func setupWindows(showMainImmediately: Bool) {
-        mainWebView = nativeBridge.makeWebView(frame: NSRect(x: 0, y: 0, width: 1120, height: 760), token: backend.sessionToken)
-        hudWebView = nativeBridge.makeWebView(frame: NSRect(x: 0, y: 0, width: 680, height: 420), token: backend.sessionToken)
+    @MainActor
+    func handleDroppedFiles(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        let ext = first.pathExtension.lowercased()
+        showMainWindow()
+        if urls.count == 1 && (["png", "jpg", "jpeg", "webp", "heic", "pdf"].contains(ext)) {
+            AppState.shared.loadScanFile(url: first)
+        } else {
+            AppState.shared.selectedTab = .chat
+            AppState.shared.attachFileURLs(urls)
+        }
+    }
 
-        let (win, tb) = WindowChromeBuilder.makeMainWindow(delegate: self, webView: mainWebView)
+    // MARK: - Window Setup (Instant Native SwiftUI Launch — Zero WebView, Zero Loading Screen!)
+    @MainActor
+    private func setupWindows(state: AppState, showMainImmediately: Bool) {
+        let (win, tb) = WindowChromeBuilder.makeMainWindow(delegate: self, state: state)
         mainWindow = win
         mainToolbar = tb
+        tb.updateEngines(state.providers, selectedID: state.chatProviderID)
 
-        let (panel, hdr) = WindowChromeBuilder.makeHudPanel(delegate: self, webView: hudWebView)
-        hudPanel = panel
-        hudHeader = hdr
+        hudPanel = WindowChromeBuilder.makeHudPanel(delegate: self, state: state)
 
-        hdr.onEngineSelected = { [weak self] providerID in
-            NativeBridge.callJS(
-                self?.hudWebView,
-                body: "window.setHudEngine && window.setHudEngine(id);",
-                arguments: ["id": providerID]
-            )
-        }
-        hdr.onDocsToggled = { [weak self] enabled in
-            NativeBridge.callJS(
-                self?.hudWebView,
-                body: "window.setHudUseDocs && window.setHudUseDocs(enabled);",
-                arguments: ["enabled": enabled]
-            )
-        }
-        hdr.onOpenMainApp = { [weak self] in
-            self?.hideHud(restorePreviousApp: false)
-            self?.showMainWindow()
-        }
-        hdr.onClose = { [weak self] in
-            self?.hideHud()
-        }
-
-        showLoadingPage(message: "Starting Local AI…", isError: false)
         if showMainImmediately {
             mainWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
-    private func showLoadingPage(message: String, isError: Bool) {
-        let escaped = message
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-        let retryBlock = isError
-            ? """
-              <button onclick="window.webkit.messageHandlers.localai.postMessage({action:'retryBackend'})"
-                style="margin-top:14px;padding:7px 16px;border-radius:999px;border:0;background:#0a84ff;color:#fff;font-size:13px;font-weight:500;cursor:pointer;">
-                Retry Starting Backend
-              </button>
-              """
-            : ""
-        let color = isError ? "#ff453a" : "#8e8e93"
-        let html = """
-        <!DOCTYPE html><html><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center;color:\(color);background:transparent;-webkit-user-select:none;">
-          <div style="font-size:14px;font-weight:500;max-width:460px;line-height:1.5;">\(escaped)</div>
-          \(retryBlock)
-        </body></html>
-        """
-        mainWebView.loadHTMLString(html, baseURL: nil)
-    }
-
-    private func startBackendAndLoad() {
-        mainLoaded = false
-        hudLoaded = false
-        backend.start()
-        backend.waitUntilReady(retries: 45) { [weak self] ready, errMsg in
-            guard let self = self else { return }
-            if ready {
-                if let mainURL = URL(string: "\(self.backend.baseURLString)/"),
-                   let hudURL = URL(string: "\(self.backend.baseURLString)/hud") {
-                    self.mainWebView.load(URLRequest(url: mainURL))
-                    self.hudWebView.load(URLRequest(url: hudURL))
-                }
-            } else {
-                self.showLoadingPage(message: errMsg ?? "Could not start Local AI backend.", isError: true)
+    @MainActor
+    private func bindToolbarSync(state: AppState) {
+        state.$providers
+            .combineLatest(state.$chatProviderID)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] providers, selectedID in
+                self?.mainToolbar?.updateEngines(providers, selectedID: selectedID)
             }
-        }
-    }
-
-    func restartBackendAndReload() {
-        showLoadingPage(message: "Restarting Local AI…", isError: false)
-        startBackendAndLoad()
-    }
-
-    func webViewDidFinishLoad(_ webView: WKWebView) {
-        pushSystemAccentColor(to: webView)
-        if webView == mainWebView, webView.url?.host == "127.0.0.1" {
-            mainLoaded = true
-            let actions = pendingMainJS
-            pendingMainJS.removeAll()
-            actions.forEach { $0() }
-        } else if webView == hudWebView, webView.url?.host == "127.0.0.1" {
-            hudLoaded = true
-            if let payload = pendingHudPayload {
-                pendingHudPayload = nil
-                deliverHudPayload(payload)
-            }
-        }
-    }
-
-    private func runOnMainWebView(_ block: @escaping () -> Void) {
-        if mainLoaded {
-            block()
-        } else {
-            pendingMainJS.append(block)
-        }
-    }
-
-    // MARK: - Live System Accent Color Sync
-    private func observeSystemAccentColor() {
-        accentObserver = NotificationCenter.default.addObserver(
-            forName: NSColor.systemColorsDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self = self else { return }
-            self.pushSystemAccentColor(to: self.mainWebView)
-            self.pushSystemAccentColor(to: self.hudWebView)
-        }
-    }
-
-    private func pushSystemAccentColor(to webView: WKWebView) {
-        guard let rgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return }
-        let r = Int((rgb.redComponent * 255).rounded())
-        let g = Int((rgb.greenComponent * 255).rounded())
-        let b = Int((rgb.blueComponent * 255).rounded())
-        NativeBridge.callJS(
-            webView,
-            body: "window.applyNativeTheme && window.applyNativeTheme(r, g, b);",
-            arguments: ["r": r, "g": g, "b": b]
-        )
+            .store(in: &cancellables)
     }
 
     func updateStatusBarLabel(_ text: String) {
@@ -311,8 +181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
-    // MARK: - Menus & Status Bar
-    private func setupStatusBar() {
+    // MARK: - Status Bar (Interactive SwiftUI Popover on Left-Click + Context Menu on Right-Click)
+    @MainActor
+    private func setupStatusBar(state: AppState) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
             if let img = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Local AI") {
@@ -322,7 +193,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 btn.title = "AI"
             }
             btn.toolTip = "Local AI"
+            btn.target = self
+            btn.action = #selector(statusItemClicked(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+
+        statusPopover = NSPopover()
+        statusPopover.behavior = .transient
+        statusPopover.animates = true
+        statusPopover.contentViewController = NSHostingController(rootView: MenuBarPopoverView(state: state))
 
         let menu = NSMenu()
         statusEngineItem = NSMenuItem(title: "Local AI", action: nil, keyEquivalent: "")
@@ -333,10 +212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let items: [(String, Selector, String)] = [
             ("Quick Ask (⌘⌥Space)", #selector(toggleHud), "sparkles"),
             ("Capture Screen to HUD (⌘⇧S)", #selector(triggerQuickOcr), "viewfinder"),
-            ("Pick Window or Display to HUD (⌘⇧D)", #selector(triggerWindowPickerScan), "macwindow.on.rectangle"),
-            ("Scan Screen to Clipboard (⌘⇧⌥O)", #selector(triggerHeadlessOcr), "doc.text.viewfinder"),
+            ("Pick Window or Display (⌘⇧D)", #selector(triggerWindowPickerScan), "macwindow.on.rectangle"),
+            ("Instant OCR to Clipboard (⌘⇧⌥O)", #selector(triggerHeadlessOcr), "doc.text.viewfinder"),
             ("Writing Tools (⌘⇧⌥W)", #selector(triggerWritingToolsHud), "wand.and.stars"),
-            ("Ask About Screen (⌘⇧⌥E)", #selector(triggerVisualIntelligence), "eye"),
         ]
         for (title, sel, sym) in items {
             let mi = NSMenuItem(title: title, action: sel, keyEquivalent: "")
@@ -349,39 +227,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let openItem = NSMenuItem(title: "Open Local AI", action: #selector(showMainWindowObjc), keyEquivalent: "")
         openItem.target = self
-        openItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         menu.addItem(openItem)
-
-        let newChatItem = NSMenuItem(title: "New Chat", action: #selector(triggerNewChat), keyEquivalent: "")
-        newChatItem.target = self
-        newChatItem.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
-        menu.addItem(newChatItem)
 
         statusPinMenuItem = NSMenuItem(title: "Float Window on Top", action: #selector(toggleAlwaysOnTop), keyEquivalent: "")
         statusPinMenuItem.target = self
-        statusPinMenuItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
         menu.addItem(statusPinMenuItem)
 
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: "")
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: "")
         settingsItem.target = self
-        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         menu.addItem(settingsItem)
 
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Local AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem.menu = menu
+        statusMenu = menu
     }
 
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        guard let ev = NSApp.currentEvent else {
+            toggleMenuBarPopover()
+            return
+        }
+        if ev.type == .rightMouseUp || ev.modifierFlags.contains(.control) {
+            closeMenuBarPopover()
+            statusItem.menu = statusMenu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            toggleMenuBarPopover()
+        }
+    }
+
+    func toggleMenuBarPopover() {
+        guard let btn = statusItem.button else { return }
+        if statusPopover.isShown {
+            statusPopover.performClose(nil)
+        } else {
+            statusPopover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            statusPopover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    func closeMenuBarPopover() {
+        if statusPopover?.isShown == true {
+            statusPopover.performClose(nil)
+        }
+    }
+
+    // MARK: - Native macOS Menu Bar
     private func setupMenus() {
         let mainMenu = NSMenu()
 
-        // 1. Application Menu
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu(title: "Local AI")
         appMenu.addItem(NSMenuItem(title: "About Local AI", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
         appMenu.addItem(NSMenuItem.separator())
-        let prefsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: ",")
+        let prefsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         prefsItem.target = self
         appMenu.addItem(prefsItem)
         appMenu.addItem(NSMenuItem.separator())
@@ -400,7 +301,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(NSMenuItem(title: "Quit Local AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
 
-        // 2. File Menu
         let fileItem = NSMenuItem()
         mainMenu.addItem(fileItem)
         let fileMenu = NSMenu(title: "File")
@@ -411,11 +311,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         exportItem.target = self
         fileMenu.addItem(exportItem)
         fileMenu.addItem(NSMenuItem.separator())
-        // Uses responder chain performClose: so ⌘W closes whichever window (Main or HUD) is currently key!
         fileMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
         fileItem.submenu = fileMenu
 
-        // 3. Edit Menu
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
@@ -428,19 +326,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
         editItem.submenu = editMenu
 
-        // 4. View Menu
         let viewItem = NSMenuItem()
         mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
         let chatTab = NSMenuItem(title: "Chat", action: #selector(openChatTab), keyEquivalent: "1")
         chatTab.target = self
         viewMenu.addItem(chatTab)
-        let scanTab = NSMenuItem(title: "Scan", action: #selector(openScanTab), keyEquivalent: "2")
+        let scanTab = NSMenuItem(title: "Scan & OCR", action: #selector(openScanTab), keyEquivalent: "2")
         scanTab.target = self
         viewMenu.addItem(scanTab)
-        let setTab = NSMenuItem(title: "Settings", action: #selector(openSettingsTab), keyEquivalent: "3")
-        setTab.target = self
-        viewMenu.addItem(setTab)
         viewMenu.addItem(NSMenuItem.separator())
         let toggleSide = NSMenuItem(title: "Toggle Sidebar", action: #selector(triggerToggleSidebar), keyEquivalent: "\\")
         toggleSide.target = self
@@ -458,7 +352,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenu.addItem(fullScreen)
         viewItem.submenu = viewMenu
 
-        // 5. Capture & Tools Menu
         let capItem = NSMenuItem()
         mainMenu.addItem(capItem)
         let capMenu = NSMenu(title: "Capture")
@@ -470,12 +363,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         areaItem.keyEquivalentModifierMask = [.command, .shift]
         areaItem.target = self
         capMenu.addItem(areaItem)
-        let pickerItem = NSMenuItem(title: "Pick Window or Display to HUD…", action: #selector(triggerWindowPickerScan), keyEquivalent: "d")
+        let pickerItem = NSMenuItem(title: "Pick Window or Display…", action: #selector(triggerWindowPickerScan), keyEquivalent: "d")
         pickerItem.keyEquivalentModifierMask = [.command, .shift]
         pickerItem.target = self
         capMenu.addItem(pickerItem)
         capMenu.addItem(NSMenuItem.separator())
-        let headlessItem = NSMenuItem(title: "Scan Screen to Clipboard", action: #selector(triggerHeadlessOcr), keyEquivalent: "o")
+        let headlessItem = NSMenuItem(title: "Instant OCR to Clipboard", action: #selector(triggerHeadlessOcr), keyEquivalent: "o")
         headlessItem.keyEquivalentModifierMask = [.command, .shift, .option]
         headlessItem.target = self
         capMenu.addItem(headlessItem)
@@ -483,13 +376,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         writingItem.keyEquivalentModifierMask = [.command, .shift, .option]
         writingItem.target = self
         capMenu.addItem(writingItem)
-        let visualItem = NSMenuItem(title: "Ask About Screen", action: #selector(triggerVisualIntelligence), keyEquivalent: "e")
-        visualItem.keyEquivalentModifierMask = [.command, .shift, .option]
-        visualItem.target = self
-        capMenu.addItem(visualItem)
         capItem.submenu = capMenu
 
-        // 6. Window Menu
         let winItem = NSMenuItem()
         mainMenu.addItem(winItem)
         let winMenu = NSMenu(title: "Window")
@@ -503,23 +391,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    // MARK: - Window & HUD Controls
+    // MARK: - Window, HUD & Settings Controls
     func showMainWindow() {
-        mainWindow.makeKeyAndOrderFront(nil)
+        mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func showMainWindowObjc() { showMainWindow() }
 
+    @objc func openSettingsWindow() {
+        Task { @MainActor in
+            if self.settingsWindow == nil {
+                self.settingsWindow = WindowChromeBuilder.makeSettingsWindow(delegate: self, state: AppState.shared)
+            }
+            self.settingsWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     private func positionHudIfNeeded() {
-        // Keep user's saved/dragged position if it's visible on any connected screen
         let current = hudPanel.frame
         let onAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(current) }
         let hasSaved = UserDefaults.standard.string(forKey: "NSWindow Frame LocalAIHUDPanel") != nil
-        if hasSaved && onAnyScreen {
-            return
-        }
-        // Otherwise place cleanly in the upper-center of the screen where the mouse cursor is
+        if hasSaved && onAnyScreen { return }
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first
         if let vf = screen?.visibleFrame {
             let x = vf.midX - current.width / 2
@@ -531,34 +425,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func openHud(payload: [String: Any]) {
-        DispatchQueue.main.async {
+        Task { @MainActor in
             if let front = NSWorkspace.shared.frontmostApplication,
                front.bundleIdentifier != Bundle.main.bundleIdentifier {
                 self.previousFrontApp = front
             }
+            AppState.shared.loadHudPayload(payload)
             self.positionHudIfNeeded()
             self.hudPanel.makeKeyAndOrderFront(nil)
-            // Note: because HUDPanel is .nonactivatingPanel, calling makeKeyAndOrderFront
-            // gives keyboard focus WITHOUT yanking the main window from another Space!
-            if self.hudLoaded {
-                self.deliverHudPayload(payload)
-            } else {
-                self.pendingHudPayload = payload
-            }
         }
-    }
-
-    private func deliverHudPayload(_ payload: [String: Any]) {
-        NativeBridge.callJS(
-            hudWebView,
-            body: "window.hudLoad && window.hudLoad(payload);",
-            arguments: ["payload": payload]
-        )
     }
 
     func hideHud(restorePreviousApp: Bool = true) {
         DispatchQueue.main.async {
-            self.hudPanel.orderOut(nil)
+            self.hudPanel?.orderOut(nil)
             if restorePreviousApp, let prev = self.previousFrontApp, !prev.isTerminated {
                 prev.activate(options: [])
             }
@@ -567,7 +447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func toggleHud() {
-        if hudPanel.isVisible {
+        if hudPanel?.isVisible == true {
             hideHud()
         } else {
             openHud(payload: ["mode": "ask"])
@@ -576,49 +456,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func toggleAlwaysOnTop() {
         isPinned.toggle()
-        mainWindow.level = isPinned ? .floating : .normal
+        mainWindow?.level = isPinned ? .floating : .normal
         statusPinMenuItem?.state = isPinned ? .on : .off
         viewPinMenuItem?.state = isPinned ? .on : .off
         mainToolbar?.updatePinState(isPinned)
-    }
-
-    func mainEngineSelectedFromToolbar(providerID: String) {
-        runOnMainWebView {
-            NativeBridge.callJS(
-                self.mainWebView,
-                body: "window.setMainEngine && window.setMainEngine(id);",
-                arguments: ["id": providerID]
-            )
-        }
+        Task { @MainActor in AppState.shared.isWindowPinned = self.isPinned }
     }
 
     func setGlobalCmdShiftSEnabled(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: "LocalAIGlobalCmdShiftS")
-        hotKeyManager.registerAll(includeCmdShiftS: enabled)
+        hotKeyManager?.registerAll(includeCmdShiftS: enabled)
     }
 
-    func openImageInMainScan(dataURL: String) {
-        hideHud(restorePreviousApp: false)
-        showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(
-                self.mainWebView,
-                body: "window.onNativeCapturedScan && window.onNativeCapturedScan(url, false);",
-                arguments: ["url": dataURL]
-            )
-        }
+    func startVoiceInput(engine: String, language: String) {
+        voiceManager?.start(engine: engine, language: language)
     }
 
-    func openConversationInMainWindow(convId: String) {
-        hideHud(restorePreviousApp: false)
-        showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(
-                self.mainWebView,
-                body: "window.openSavedConversation && window.openSavedConversation(cid);",
-                arguments: ["cid": convId]
-            )
-        }
+    func stopVoiceInput() {
+        voiceManager?.stop()
     }
 
     func replacePreviousAppSelection(with text: String, completion: @escaping (Bool, String) -> Void) {
@@ -630,14 +484,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Actions & Native Screen Capture Flows
     private func handleGlobalHotKey(_ action: GlobalHotKeyAction) {
         switch action {
-        case .quickHUD:
-            toggleHud()
-        case .headlessOCR:
-            triggerHeadlessOcr()
-        case .writingTools:
-            triggerWritingToolsHud()
-        case .visualIntelligence, .hudScreenCapture:
-            triggerQuickOcr()
+        case .quickHUD: toggleHud()
+        case .headlessOCR: triggerHeadlessOcr()
+        case .writingTools: triggerWritingToolsHud()
+        case .visualIntelligence, .hudScreenCapture: triggerQuickOcr()
         }
     }
 
@@ -652,12 +502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return
             }
 
-            // Instant on-device Apple Vision OCR (<200ms, 0 VRAM!)
-            DispatchQueue.global(qos: .userInitiated).async {
+            Task.detached(priority: .userInitiated) {
                 let ocr = VisionOCRManager.shared.recognize(dataURL: result.dataURL)
                 if ocr.ok {
                     let combined = !ocr.text.isEmpty ? ocr.text : ocr.barcodes.joined(separator: "\n")
-                    DispatchQueue.main.async {
+                    await MainActor.run {
                         let pb = NSPasteboard.general
                         pb.clearContents()
                         pb.setString(combined, forType: .string)
@@ -668,18 +517,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     return
                 }
-                // Fallback to LLM Vision OCR if Apple Vision detected nothing (e.g. dense math/handwriting)
-                DispatchQueue.main.async {
+
+                await MainActor.run {
                     self.sendNativeNotification(title: "Local AI OCR", body: "Reading with AI Vision…")
                 }
-                self.backend.postJSON(path: "/api/capture/headless-ocr-image", body: ["image_data_url": result.dataURL], timeout: 120) { obj in
-                    let ok = (obj?["ok"] as? Bool) ?? false
-                    let txt = (obj?["text"] as? String) ?? ""
-                    if ok && !txt.isEmpty {
-                        self.sendNativeNotification(title: "OCR Copied (\(txt.count) chars)", body: txt)
+                var collected = ""
+                let req = InferenceRequest(
+                    messages: [["role": "user", "content": "Transcribe all visible text cleanly."]],
+                    useDocs: false,
+                    useTools: false,
+                    imageDataURL: result.dataURL,
+                    maxTokens: 2000,
+                    temperature: 0.05
+                )
+                await InferenceEngine.shared.streamChat(request: req) { ev in
+                    if case .done(let full, _, _) = ev { collected = full }
+                }
+                let finalText = collected
+                await MainActor.run {
+                    if !finalText.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(finalText, forType: .string)
+                        self.sendNativeNotification(title: "AI OCR Copied (\(finalText.count) chars)", body: finalText)
                     } else {
-                        let err = (obj?["error"] as? String) ?? "No text detected."
-                        self.sendNativeNotification(title: "Local AI OCR Error", body: err)
+                        self.sendNativeNotification(title: "Local AI OCR", body: "No text detected.")
                     }
                 }
             }
@@ -687,7 +548,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func triggerWritingToolsHud() {
-        // Record frontmost app before opening HUD so ⌘↩ Replace returns focus accurately
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             self.previousFrontApp = front
@@ -701,26 +561,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "from_selection": fromSelection,
                 ])
             }
-        }
-    }
-
-    @objc func triggerVisualIntelligence() {
-        let hideList = [mainWindow, hudPanel].compactMap { $0 }
-        screenCapture.captureInteractiveArea(hideWindows: hideList) { [weak self] result in
-            guard let self = self else { return }
-            guard result.ok, !result.dataURL.isEmpty else {
-                if !result.cancelled && !result.error.isEmpty {
-                    self.sendNativeNotification(title: "Local AI Screen Capture", body: result.error)
-                }
-                return
-            }
-            self.openHud(payload: [
-                "mode": "visual",
-                "image_data_url": result.dataURL,
-                "barcodes": result.barcodes,
-                "prompt": "Explain what is on my screen and help me with it.",
-                "auto_run": false,
-            ])
         }
     }
 
@@ -753,6 +593,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "mode": "visual",
                 "image_data_url": result.dataURL,
                 "image_label": "Window / Display capture",
+                "barcodes": result.barcodes,
                 "prompt": "",
                 "auto_run": false,
             ])
@@ -760,81 +601,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func runFileOcr(path: String) {
-        sendNativeNotification(title: "Local AI OCR", body: "Scanning \((path as NSString).lastPathComponent)…")
-        backend.postJSON(path: "/api/capture/file-ocr", body: ["path": path], timeout: 120) { [weak self] obj in
-            let ok = (obj?["ok"] as? Bool) ?? false
-            let txt = (obj?["text"] as? String) ?? ""
-            let name = (obj?["name"] as? String) ?? (path as NSString).lastPathComponent
-            if ok && !txt.isEmpty {
-                self?.sendNativeNotification(title: "OCR Copied: \(name)", body: txt)
+        let url = URL(fileURLWithPath: path)
+        sendNativeNotification(title: "Local AI OCR", body: "Scanning \(url.lastPathComponent)…")
+        Task.detached(priority: .userInitiated) {
+            let ext = url.pathExtension.lowercased()
+            let txt: String
+            if ext == "pdf" {
+                txt = SQLiteStore.extractText(from: url)
             } else {
-                self?.sendNativeNotification(title: "Local AI OCR Error", body: (obj?["error"] as? String) ?? "Failed to scan file.")
+                let r = VisionOCRManager.shared.recognize(fileURL: url)
+                txt = !r.text.isEmpty ? r.text : r.barcodes.joined(separator: "\n")
+            }
+            await MainActor.run {
+                if !txt.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(txt, forType: .string)
+                    self.sendNativeNotification(title: "OCR Copied: \(url.lastPathComponent)", body: txt)
+                } else {
+                    self.sendNativeNotification(title: "Local AI OCR", body: "No text found in \(url.lastPathComponent).")
+                }
             }
         }
     }
 
     func openFileInHud(filePath: String) {
-        backend.postJSON(path: "/api/capture/read-file", body: ["path": filePath], timeout: 30) { [weak self] obj in
-            guard let obj = obj,
-                  let ok = obj["ok"] as? Bool, ok,
-                  let content = obj["content"] as? String else { return }
-            let name = (obj["name"] as? String) ?? "File"
-            self?.openHud(payload: [
-                "mode": "inspect",
-                "prompt": "Explain and summarize \(name):",
-                "text": content,
-                "auto_run": true,
-            ])
+        let url = URL(fileURLWithPath: filePath)
+        Task.detached(priority: .userInitiated) {
+            let content = String(SQLiteStore.extractText(from: url).prefix(30_000))
+            guard !content.isEmpty else { return }
+            await MainActor.run {
+                self.openHud(payload: [
+                    "mode": "inspect",
+                    "prompt": "Explain and summarize \(url.lastPathComponent):",
+                    "text": content,
+                    "auto_run": true,
+                ])
+            }
         }
     }
 
-    // MARK: - Navigation & UI Actions
+    // MARK: - Navigation Actions
     @objc func triggerNewChat() {
         showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.newChat && window.newChat();")
-        }
+        Task { @MainActor in AppState.shared.newChat() }
     }
 
     @objc func triggerExportChat() {
         showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.exportCurrentChat && window.exportCurrentChat();")
-        }
-    }
-
-    @objc func triggerPalette() {
-        showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.togglePalette && window.togglePalette();")
-        }
-    }
-
-    @objc func triggerToggleSidebar() {
-        showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.toggleSidebar && window.toggleSidebar();")
-        }
+        Task { @MainActor in AppState.shared.exportActiveChatMarkdown() }
     }
 
     @objc func openChatTab() {
         showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.switchTab && window.switchTab('chat');")
-        }
+        Task { @MainActor in AppState.shared.selectedTab = .chat }
     }
 
     @objc func openScanTab() {
         showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.switchTab && window.switchTab('scan');")
-        }
+        Task { @MainActor in AppState.shared.selectedTab = .scan }
     }
 
-    @objc func openSettingsTab() {
+    @objc func triggerToggleSidebar() {
         showMainWindow()
-        runOnMainWebView {
-            NativeBridge.callJS(self.mainWebView, body: "window.switchTab && window.switchTab('settings');")
-        }
+        Task { @MainActor in AppState.shared.sidebarVisible.toggle() }
+    }
+
+    @objc func triggerPalette() {
+        showMainWindow()
+        Task { @MainActor in AppState.shared.showCommandPalette.toggle() }
     }
 }

@@ -13,8 +13,8 @@ final class ServiceProvider: NSObject {
             error.pointee = "No text selected." as NSString
             return
         }
-        guard let result = delegate?.backend.syncTransform(mode: mode, text: text) else {
-            error.pointee = "Local AI backend unavailable or failed." as NSString
+        guard let result = InferenceEngine.shared.runSyncTransform(mode: mode, text: text) else {
+            error.pointee = "Local AI engine unavailable or failed." as NSString
             return
         }
         pboard.clearContents()
@@ -76,13 +76,22 @@ final class ServiceProvider: NSObject {
     }
 
     @objc func indexFolders(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
-        for path in extractFilePaths(pboard) {
-            var isDir: ObjCBool = false
-            let target = (FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue)
-                ? path
-                : (path as NSString).deletingLastPathComponent
-            delegate?.backend.postJSON(path: "/api/docs/add-folder", body: ["path": target]) { [weak self] _ in
-                self?.delegate?.sendNativeNotification(title: "Local AI — My Files", body: "Indexed folder: \((target as NSString).lastPathComponent)")
+        let paths = extractFilePaths(pboard)
+        let del = self.delegate
+        Task.detached(priority: .utility) {
+            for path in paths {
+                var isDir: ObjCBool = false
+                let target = (FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue)
+                    ? path
+                    : (path as NSString).deletingLastPathComponent
+                let r = SQLiteStore.shared.indexFolder(target)
+                await MainActor.run {
+                    AppState.shared.refreshDocsStats()
+                    del?.sendNativeNotification(
+                        title: "Local AI — My Files",
+                        body: "Indexed \(r.indexed) files in \((target as NSString).lastPathComponent)"
+                    )
+                }
             }
         }
     }

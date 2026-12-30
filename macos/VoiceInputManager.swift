@@ -1,7 +1,6 @@
 import Foundation
 import Speech
 import AVFoundation
-import WebKit
 
 final class VoiceInputManager {
     private let audioEngine = AVAudioEngine()
@@ -13,24 +12,19 @@ final class VoiceInputManager {
     private var activeLanguage: String = ""
     private var isStoppingManually = false
 
-    weak var targetWebView: WKWebView?
-    private unowned let backend: BackendManager
-    private let onTranscript: (WKWebView?, String, Bool) -> Void
-    private let onError: (WKWebView?, String) -> Void
+    private let onTranscript: (String, Bool) -> Void
+    private let onError: (String) -> Void
 
     init(
-        backend: BackendManager,
-        onTranscript: @escaping (WKWebView?, String, Bool) -> Void,
-        onError: @escaping (WKWebView?, String) -> Void
+        onTranscript: @escaping (String, Bool) -> Void,
+        onError: @escaping (String) -> Void
     ) {
-        self.backend = backend
         self.onTranscript = onTranscript
         self.onError = onError
     }
 
-    func start(engine: String, language: String, target: WKWebView?) {
+    func start(engine: String, language: String) {
         stopAll()
-        targetWebView = target
         activeEngine = engine.isEmpty ? "apple" : engine
         activeLanguage = language
         isStoppingManually = false
@@ -76,17 +70,20 @@ final class VoiceInputManager {
     }
 
     private func startAppleSpeech(language: String) {
-        // Request Microphone FIRST to avoid AVAudioEngine 0-channel format crash
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] micGranted in
             guard let self = self else { return }
             guard micGranted else {
-                self.onError(self.targetWebView, "Microphone permission is required in System Settings → Privacy & Security → Microphone.")
+                DispatchQueue.main.async {
+                    self.onError("Microphone permission is required in System Settings → Privacy & Security → Microphone.")
+                }
                 return
             }
             SFSpeechRecognizer.requestAuthorization { [weak self] auth in
                 guard let self = self else { return }
                 guard auth == .authorized else {
-                    self.onError(self.targetWebView, "Speech Recognition permission is required in System Settings → Privacy & Security → Speech Recognition.")
+                    DispatchQueue.main.async {
+                        self.onError("Speech Recognition permission is required in System Settings → Privacy & Security → Speech Recognition.")
+                    }
                     return
                 }
                 DispatchQueue.main.async {
@@ -102,14 +99,14 @@ final class VoiceInputManager {
             : (SFSpeechRecognizer(locale: Locale(identifier: language)) ?? SFSpeechRecognizer())
 
         guard let recognizer = recognizer, recognizer.isAvailable else {
-            onError(targetWebView, "Apple Speech Recognition is currently unavailable.")
+            onError("Apple Speech Recognition is currently unavailable.")
             return
         }
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0 && format.channelCount > 0 else {
-            onError(targetWebView, "No active microphone input device detected.")
+            onError("No active microphone input device detected.")
             return
         }
 
@@ -130,14 +127,16 @@ final class VoiceInputManager {
             try audioEngine.start()
         } catch {
             stopAll()
-            onError(targetWebView, "Could not start microphone input: \(error.localizedDescription)")
+            onError("Could not start microphone input: \(error.localizedDescription)")
             return
         }
 
         self.recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
             guard let self = self else { return }
             if let res = result {
-                self.onTranscript(self.targetWebView, res.bestTranscription.formattedString, res.isFinal)
+                DispatchQueue.main.async {
+                    self.onTranscript(res.bestTranscription.formattedString, res.isFinal)
+                }
                 if res.isFinal {
                     self.stopAll()
                 }
@@ -145,7 +144,7 @@ final class VoiceInputManager {
                 let manual = self.isStoppingManually
                 self.stopAll()
                 if !manual {
-                    self.onError(self.targetWebView, error.localizedDescription)
+                    DispatchQueue.main.async { self.onError(error.localizedDescription) }
                 }
             }
         }
@@ -155,7 +154,9 @@ final class VoiceInputManager {
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             guard let self = self else { return }
             guard granted else {
-                self.onError(self.targetWebView, "Microphone permission is required in System Settings.")
+                DispatchQueue.main.async {
+                    self.onError("Microphone permission is required in System Settings.")
+                }
                 return
             }
             DispatchQueue.main.async {
@@ -173,35 +174,94 @@ final class VoiceInputManager {
                     let rec = try AVAudioRecorder(url: tmpURL, settings: settings)
                     rec.prepareToRecord()
                     guard rec.record() else {
-                        self.onError(self.targetWebView, "Could not start audio recording.")
+                        self.onError("Could not start audio recording.")
                         return
                     }
                     self.audioRecorder = rec
                     self.recordingWavURL = tmpURL
                 } catch {
-                    self.onError(self.targetWebView, "Microphone recording failed: \(error.localizedDescription)")
+                    self.onError("Microphone recording failed: \(error.localizedDescription)")
                 }
             }
         }
     }
 
     private func transcribeRecordedWav(wavURL: URL, engine: String, language: String) {
-        backend.postJSON(
-            path: "/api/voice/transcribe",
-            body: ["wav_path": wavURL.path, "engine": engine, "language": language],
-            timeout: 65
-        ) { [weak self] obj in
+        Task.detached(priority: .userInitiated) { [weak self] in
+            defer { try? FileManager.default.removeItem(at: wavURL) }
             guard let self = self else { return }
-            guard let obj = obj else {
-                self.onError(self.targetWebView, "Voice transcription failed.")
+            let cfg = SettingsStore.shared.load()
+
+            if engine == "cloud" {
+                let (ok, textOrErr) = await InferenceEngine.shared.transcribeAudioWithCloud(wavURL: wavURL, language: language)
+                await MainActor.run {
+                    if ok { self.onTranscript(textOrErr, true) } else { self.onError(textOrErr) }
+                }
                 return
             }
-            if let ok = obj["ok"] as? Bool, ok, let txt = obj["text"] as? String {
-                self.onTranscript(self.targetWebView, txt, true)
-            } else {
-                let msg = (obj["error"] as? String) ?? "Voice transcription failed."
-                self.onError(self.targetWebView, msg)
+
+            if engine == "whisper" {
+                let binCandidates = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "/opt/homebrew/bin/whisper-cpp"]
+                guard let bin = binCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                    await MainActor.run { self.onError("whisper-cli not found. Install via `brew install whisper-cpp`.") }
+                    return
+                }
+                let modelPath = (cfg.whisperModelPath as NSString).expandingTildeInPath
+                guard !modelPath.isEmpty && FileManager.default.fileExists(atPath: modelPath) else {
+                    await MainActor.run { self.onError("Configure Whisper model path in Settings → Voice & Shortcuts.") }
+                    return
+                }
+                var args = ["-m", modelPath, "-f", wavURL.path, "--no-timestamps"]
+                if !language.isEmpty {
+                    args.append(contentsOf: ["-l", language.components(separatedBy: CharacterSet(charactersIn: "-_")).first ?? language])
+                }
+                let (ok, out) = self.runCLI(bin: bin, args: args)
+                await MainActor.run {
+                    if ok && !out.isEmpty { self.onTranscript(out, true) }
+                    else { self.onError(out.isEmpty ? "whisper-cli returned empty text." : out) }
+                }
+                return
             }
+
+            if engine == "tinyasr" {
+                let template = cfg.tinyasrCmd.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !template.isEmpty else {
+                    await MainActor.run { self.onError("Configure TinyASR command in Settings → Voice & Shortcuts.") }
+                    return
+                }
+                let escapedWav = wavURL.path.replacingOccurrences(of: "'", with: "'\\''")
+                let cmd = template.contains("{wav}") ? template.replacingOccurrences(of: "{wav}", with: "'\(escapedWav)'") : "\(template) '\(escapedWav)'"
+                let (ok, out) = self.runCLI(bin: "/bin/zsh", args: ["-lc", cmd])
+                await MainActor.run {
+                    if ok && !out.isEmpty { self.onTranscript(out, true) }
+                    else { self.onError(out.isEmpty ? "TinyASR returned empty text." : out) }
+                }
+                return
+            }
+
+            await MainActor.run { self.onError("Unsupported voice engine: \(engine)") }
+        }
+    }
+
+    private func runCLI(bin: String, args: [String]) -> (Bool, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let out = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if proc.terminationStatus == 0 { return (true, out) }
+            let err = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (false, err.isEmpty ? "Exit \(proc.terminationStatus)" : err)
+        } catch {
+            return (false, error.localizedDescription)
         }
     }
 }
