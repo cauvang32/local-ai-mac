@@ -197,17 +197,31 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Resolve signing identity: explicit env -> persistent local dev cert -> Apple Dev ID -> ad-hoc
+# Resolve signing identity: explicit env -> persistent local cert -> ad-hoc
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+KEYCHAIN_ARGS=()
+FIND_KEYCHAIN_ARGS=()
+if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+  KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
+  FIND_KEYCHAIN_ARGS=("$CODESIGN_KEYCHAIN")
+fi
+
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Local AI Dev Signer"'; then
-    SIGN_IDENTITY="Local AI Dev Signer"
-  fi
+  for cand in "Local AI Release Signer" "Local AI Dev Signer"; do
+    if security find-identity -v -p codesigning ${FIND_KEYCHAIN_ARGS[@]+"${FIND_KEYCHAIN_ARGS[@]}"} 2>/dev/null | grep -Fq "\"${cand}\""; then
+      SIGN_IDENTITY="$cand"
+      break
+    fi
+  done
 fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "[4/5] Signing $APP_NAME with persistent identity: $SIGN_IDENTITY..."
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+  if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
+    codesign --force --deep --options runtime --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$APP_DIR"
+  else
+    codesign --force --deep ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$APP_DIR"
+  fi
 else
   echo "[4/5] Ad-hoc signing $APP_NAME (tip: run scripts/setup-dev-cert.sh locally to preserve TCC permissions across rebuilds)..."
   codesign --force --deep --sign - "$APP_DIR"
