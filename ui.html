@@ -57,6 +57,17 @@
   body.native-app .topbar { display: none; }
   body.native-app .sidebar { padding-top: 12px; }
   body.window-inactive .sidebar { opacity: 0.82; }
+  body.platform-windows {
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  body.platform-windows code,
+  body.platform-windows .code-head,
+  body.platform-windows .code-wrap pre,
+  body.platform-windows .ocr-raw,
+  body.platform-windows .search-preview,
+  body.platform-windows .kbd {
+    font-family: "Cascadia Code", "Consolas", monospace;
+  }
 
   .shell { display: flex; height: 100vh; overflow: hidden; }
   button, select, input, textarea { font-family: inherit; }
@@ -455,7 +466,7 @@
         <option value="">On-Device</option>
       </select>
       <span class="spacer"></span>
-      <button class="btn ghost" onclick="togglePalette()" title="Commands (⌘K)">⌘K</button>
+      <button class="btn ghost" id="paletteTopBtn" onclick="togglePalette()" title="Commands (⌘K)">⌘K</button>
     </header>
 
     <div class="setup-banner" id="setupBanner">
@@ -564,29 +575,29 @@
     <section class="view" id="view-settings">
       <div class="settings-scroll">
         <div class="cards">
-          <!-- macOS Permissions (Native App Only) -->
+          <!-- OS Permissions (Native App Only) -->
           <div class="card" id="permissionsCard" style="display:none">
             <div class="card-hdr">
               <div>
-                <div class="card-title">macOS Permissions</div>
-                <div class="muted">Native ScreenCaptureKit, Microphone, Speech Recognition, and Notifications status.</div>
+                <div class="card-title" id="permCardTitle">macOS Permissions</div>
+                <div class="muted" id="permCardDesc">Native ScreenCaptureKit, Microphone, Speech Recognition, and Notifications status.</div>
               </div>
               <button class="btn pill" onclick="refreshPermissions()">Refresh</button>
             </div>
             <div class="kv-row">
               <div>
-                <div><b>Screen Recording</b></div>
-                <div class="muted">Required for drag-selecting screen regions. Window Picker works even without this permission.</div>
+                <div id="permScreenTitle"><b>Screen Recording</b></div>
+                <div class="muted" id="permScreenDesc">Required for drag-selecting screen regions. Window Picker works even without this permission.</div>
               </div>
               <div class="bar-row">
                 <span class="perm-badge" id="permScreenBadge">Checking…</span>
-                <button class="btn pill" onclick="openNativeSettings('screen')">Open Settings</button>
+                <button class="btn pill" id="permScreenBtn" onclick="openNativeSettings('screen')">Open Settings</button>
               </div>
             </div>
             <div class="kv-row">
               <div>
                 <div><b>Microphone &amp; Speech Recognition</b></div>
-                <div class="muted">Used for on-device Apple Speech dictation and external voice CLIs.</div>
+                <div class="muted" id="permMicDesc">Used for on-device Apple Speech dictation and external voice CLIs.</div>
               </div>
               <div class="bar-row">
                 <span class="perm-badge" id="permMicBadge">Mic: …</span>
@@ -617,6 +628,29 @@
             </div>
 
             <div id="catalogRows"></div>
+
+            <!-- Windows One-Click llama-server.exe Runtime Installer -->
+            <div class="kv-row" id="llamaInstallRow" style="display:none">
+              <div>
+                <div><b>Install llama-server Runtime</b></div>
+                <div class="muted" id="llamaInstallDesc">Download official llama.cpp for Windows so downloaded GGUF models run locally with GPU acceleration.</div>
+              </div>
+              <div class="bar-row">
+                <select class="sel" id="llamaFlavorSel">
+                  <option value="vulkan">Vulkan GPU (NVIDIA / AMD / Intel)</option>
+                  <option value="cuda">NVIDIA CUDA 12</option>
+                  <option value="cpu">CPU Only</option>
+                </select>
+                <button class="btn primary pill" id="llamaInstallBtn" onclick="installLlamaRuntime()">Install</button>
+              </div>
+            </div>
+            <div class="kv-row" id="llamaInstallProgRow" style="display:none;flex-direction:column;align-items:stretch;gap:6px">
+              <div style="display:flex;justify-content:space-between;font-size:12px">
+                <span id="llamaInstallStatusText">Installing llama-server…</span>
+                <button class="btn ghost" style="padding:2px 8px;font-size:11.5px" onclick="cancelLlamaInstall()">Cancel</button>
+              </div>
+              <div class="prog-bar"><div class="prog-fill" id="llamaInstallProgFill"></div></div>
+            </div>
 
             <div class="kv-row" id="dlProgressRow" style="display:none;flex-direction:column;align-items:stretch;gap:6px">
               <div style="display:flex;justify-content:space-between;font-size:12px">
@@ -673,7 +707,7 @@
             <div class="card-hdr">
               <div>
                 <div class="card-title">Cloud Providers</div>
-                <div class="muted">Optional API keys for heavier tasks. Stored locally on your Mac (0600).</div>
+                <div class="muted" id="cloudDescLine">Optional API keys for heavier tasks. Stored locally on your Mac (0600).</div>
               </div>
             </div>
             <div class="grid-form">
@@ -723,11 +757,11 @@
             <div class="kv-row">
               <div>
                 <div><b>Speech Engine</b></div>
-                <div class="muted">Apple Speech is built in. Optional external CLIs are auto-detected and never bundled.</div>
+                <div class="muted" id="voiceEngineDesc">Apple Speech is built in. Optional external CLIs are auto-detected and never bundled.</div>
               </div>
               <div class="bar-row">
                 <select class="sel" id="voiceEngineSel" onchange="onVoiceEngineChange()">
-                  <option value="apple">Apple Speech (Built-in)</option>
+                  <option value="apple" id="voiceNativeOpt">Apple Speech (Built-in)</option>
                   <option value="whisper">Local whisper-cli (External)</option>
                   <option value="tinyasr">Local tinyasr-cli (External)</option>
                   <option value="cloud">Cloud Whisper (OpenAI / Groq)</option>
@@ -769,27 +803,53 @@
             <div class="card-hdr">
               <div>
                 <div class="card-title">System Integration</div>
-                <div class="muted">Menu bar launch, shortcuts, right-click Services, and Shortcuts URLs.</div>
+                <div class="muted" id="sysIntSubtitle">Menu bar launch, shortcuts, right-click Services, and Shortcuts URLs.</div>
               </div>
             </div>
             <div class="kv-row">
               <div>
-                <div><b>Launch in Menu Bar at Login</b></div>
-                <div class="muted">Keep Local AI ready silently in the background when you sign in.</div>
+                <div id="launchLoginTitle"><b>Launch in Menu Bar at Login</b></div>
+                <div class="muted" id="launchLoginDesc">Keep Local AI ready silently in the background when you sign in.</div>
               </div>
               <label class="mac-switch"><input type="checkbox" id="launchLoginChk" onchange="toggleLaunchLogin()"><span class="mac-slider"></span><span>Enabled</span></label>
             </div>
-            <div class="kv-row">
+            <div class="kv-row" id="macCaptureShortcutRow">
               <div>
                 <div><b>Global ⌘⇧S Screen Capture (Win+Shift+S)</b></div>
                 <div class="muted">Trigger floating HUD screen snip from any app using ⌘⇧S (Win+Shift+S on Windows keyboards).</div>
               </div>
               <label class="mac-switch"><input type="checkbox" id="globalCmdShiftSChk" checked onchange="toggleGlobalCmdShiftS()"><span class="mac-slider"></span><span>Enabled</span></label>
             </div>
+            <div class="kv-row" id="winCaptureShortcutRow" style="display:none">
+              <div>
+                <div><b>Global Screen Capture Shortcut</b></div>
+                <div class="muted">Trigger floating HUD screen snip from any Windows app (Windows reserves Win+Shift+S for Snipping Tool).</div>
+              </div>
+              <select class="sel" id="winCaptureShortcutSel" onchange="changeWinCaptureShortcut()">
+                <option value="alt+shift+s">Alt + Shift + S (Recommended)</option>
+                <option value="ctrl+alt+s">Ctrl + Alt + S</option>
+                <option value="ctrl+shift+s">Ctrl + Shift + S</option>
+                <option value="off">Disabled (In-app only)</option>
+              </select>
+            </div>
+            <div class="kv-row" id="winSnippingBridgeRow" style="display:none">
+              <div>
+                <div><b>Auto-Open HUD on Snipping Tool (Win+Shift+S)</b></div>
+                <div class="muted">When you snip with Windows Snipping Tool or PrintScreen, automatically pop the Local AI HUD with the screenshot.</div>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="snippingToolHudChk" onchange="toggleSnippingToolHud()"><span class="mac-slider"></span><span>Enabled</span></label>
+            </div>
+            <div class="kv-row" id="winExplorerMenuRow" style="display:none">
+              <div>
+                <div><b>Explorer Right-Click Context Menu</b></div>
+                <div class="muted">Add "Scan with Local AI", "Explain with Local AI", and "Add Folder to My Files" to Windows Explorer.</div>
+              </div>
+              <label class="mac-switch"><input type="checkbox" id="explorerMenuChk" onchange="toggleExplorerMenu()"><span class="mac-slider"></span><span>Enabled</span></label>
+            </div>
             <div class="kv-row">
               <div>
-                <div><b>Shortcuts &amp; Services</b></div>
-                <div class="muted">
+                <div id="shortcutsTitle"><b>Shortcuts &amp; Services</b></div>
+                <div class="muted" id="shortcutsSummary">
                   <code>⌘⇧S</code> Capture Screen to HUD · <code>⌘⌥Space</code> Quick Ask · <code>⌘⇧D</code> Pick Window · <code>⌘⇧⌥O</code> Scan to Clipboard · <code>⌘⇧⌥W</code> Writing Tools · <code>⌘⇧⌥E</code> Ask About Screen<br>
                   Right-click selected text or files → <b>Services → Local AI</b> · Apple Shortcuts: <code>localai://ask?q=…</code>
                 </div>
@@ -820,11 +880,43 @@
 <div class="toast" id="toast"></div>
 
 <script>
+const IS_WINDOWS = window.__LOCALAI_PLATFORM__ === "windows" ||
+  (!window.__LOCALAI_PLATFORM__ && /Win/i.test(navigator.platform || ""));
+
 if (window.__LOCALAI_NATIVE__) {
   document.body.classList.add("native-app");
   document.getElementById("permissionsCard").style.display = "flex";
 } else {
   document.getElementById("pickWindowBtn").style.display = "none";
+}
+
+if (IS_WINDOWS) {
+  document.body.classList.add("platform-windows");
+  document.getElementById("paletteTopBtn").textContent = "Ctrl+K";
+  document.getElementById("paletteTopBtn").title = "Commands (Ctrl+K)";
+  document.getElementById("permCardTitle").textContent = "Windows Privacy & Permissions";
+  document.getElementById("permCardDesc").textContent = "Native Windows Capture, Microphone, Speech, and Toast Notifications status.";
+  document.getElementById("permScreenTitle").innerHTML = "<b>Screen &amp; Window Capture</b>";
+  document.getElementById("permScreenDesc").textContent = "Works natively across all monitors on Windows 10 & 11 with no extra OS permission required.";
+  document.getElementById("permScreenBtn").style.display = "none";
+  document.getElementById("permMicDesc").textContent = "Used for built-in Windows Speech dictation and external voice CLIs.";
+  document.getElementById("cloudDescLine").textContent = "Optional API keys for heavier tasks. Stored locally in your user profile.";
+  document.getElementById("voiceStatusLine").textContent = "Windows Speech (Built-in)";
+  document.getElementById("voiceEngineDesc").textContent = "Windows Speech is built in. Optional external CLIs are auto-detected and never bundled.";
+  document.getElementById("voiceNativeOpt").value = "windows";
+  document.getElementById("voiceNativeOpt").textContent = "Windows Speech (Built-in)";
+  document.getElementById("sysIntSubtitle").textContent = "System tray launch, global shortcuts, Explorer menu, and localai:// URLs.";
+  document.getElementById("launchLoginTitle").innerHTML = "<b>Launch in System Tray at Sign-in</b>";
+  document.getElementById("macCaptureShortcutRow").style.display = "none";
+  document.getElementById("winCaptureShortcutRow").style.display = "flex";
+  document.getElementById("winSnippingBridgeRow").style.display = "flex";
+  if (window.__LOCALAI_NATIVE__) {
+    document.getElementById("winExplorerMenuRow").style.display = "flex";
+  }
+  document.getElementById("shortcutsTitle").innerHTML = "<b>Shortcuts &amp; URI Automation</b>";
+  document.getElementById("shortcutsSummary").innerHTML =
+    "<code>Alt+Shift+S</code> Capture Screen to HUD · <code>Ctrl+Alt+Space</code> Quick Ask · <code>Ctrl+Alt+Shift+D</code> Pick Window · <code>Ctrl+Alt+Shift+O</code> Scan to Clipboard · <code>Ctrl+Alt+Shift+W</code> Writing Tools · <code>Ctrl+Alt+Shift+E</code> Ask About Screen<br>" +
+    "Right-click files or folders in Explorer → <b>Local AI</b> · Run / PowerToys / Browser URI: <code>localai://ask?q=…</code>";
 }
 
 const __nativePending = new Map();
@@ -833,19 +925,28 @@ window.__resolveNative = function(reqId, payload) {
   const cb = __nativePending.get(reqId);
   if (cb) { __nativePending.delete(reqId); cb(payload); }
 };
-function postSwift(msg) {
+function hasNativeBridge() {
+  return !!(
+    (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) ||
+    (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function")
+  );
+}
+function postNative(msg) {
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) {
     window.webkit.messageHandlers.localai.postMessage(msg);
+  } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+    window.chrome.webview.postMessage(msg);
   }
 }
+const postSwift = postNative;
 function callNative(action, params = {}) {
-  if (!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai)) {
+  if (!hasNativeBridge()) {
     return Promise.resolve(null);
   }
   return new Promise(resolve => {
     const reqId = "m" + (++__nativeSeq);
     __nativePending.set(reqId, resolve);
-    postSwift(Object.assign({action, reqId}, params));
+    postNative(Object.assign({action, reqId}, params));
   });
 }
 
@@ -1284,7 +1385,7 @@ async function openConversation(cid) {
       lastAnswerText = m.content;
       div.className = "msg asst";
       const src = (m.sources && m.sources.length)
-        ? `<div class="msg-sources">From your files: ${m.sources.map(s => `${escapeHtml(s.file_path.split("/").pop())}:${s.start_line}-${s.end_line}`).join(", ")}</div>`
+        ? `<div class="msg-sources">From your files: ${m.sources.map(s => `${escapeHtml(s.file_path.split(/[/\\]/).pop())}:${s.start_line}-${s.end_line}`).join(", ")}</div>`
         : "";
       const thk = m.thinking ? `<details class="msg-think"><summary>Reasoning</summary><pre>${escapeHtml(m.thinking)}</pre></details>` : "";
       div.innerHTML = `<div class="msg-asst-inner">${src}${thk}<div class="md-body">${renderMarkdown(m.content)}</div>${makeAsstFoot(m.content, m.stats)}</div>`;
@@ -1384,7 +1485,7 @@ async function sendAsk(overridePrompt = null, forceProviderId = null) {
     if (ev === "meta" && data.conv_id) {
       currentConvId = data.conv_id;
     } else if (ev === "sources" && Array.isArray(data)) {
-      srcEl.textContent = "From your files: " + data.map(s => `${s.file_path.split("/").pop()}:${s.start_line}-${s.end_line}`).join(", ");
+      srcEl.textContent = "From your files: " + data.map(s => `${s.file_path.split(/[/\\]/).pop()}:${s.start_line}-${s.end_line}`).join(", ");
     } else if (ev === "thinking") {
       thinkBox.style.display = "block";
       accThink += data.text || "";
@@ -1508,7 +1609,7 @@ async function pasteMacClipboard() {
     setOcrImage(r.data_url);
     toast("Image pasted");
   } else {
-    toast((r && r.error) || "Press ⌘V to paste an image");
+    toast((r && r.error) || (IS_WINDOWS ? "Press Ctrl+V to paste an image" : "Press ⌘V to paste an image"));
   }
 }
 
@@ -1591,6 +1692,9 @@ async function refreshPermissions() {
   if (typeof p.launch_at_login === "boolean") {
     document.getElementById("launchLoginChk").checked = p.launch_at_login;
   }
+  if (typeof p.explorer_context_menu === "boolean") {
+    document.getElementById("explorerMenuChk").checked = p.explorer_context_menu;
+  }
 }
 
 function openNativeSettings(pane) {
@@ -1611,6 +1715,43 @@ async function cancelDownload() {
   await fetch("/api/models/download/cancel", {method: "POST"});
   toast("Download cancelled");
   refreshStatus();
+}
+
+let llamaInstallTimer = null;
+async function installLlamaRuntime() {
+  const flavor = document.getElementById("llamaFlavorSel").value || "vulkan";
+  const r = await fetch("/api/runtime/install-llama", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({flavor})
+  }).then(x => x.json());
+  toast(r.message || "Installing llama-server…");
+  if (r.ok) pollLlamaInstall();
+}
+
+async function cancelLlamaInstall() {
+  await fetch("/api/runtime/install-llama/cancel", {method: "POST"});
+  toast("Runtime installation cancelled");
+  refreshStatus();
+}
+
+function pollLlamaInstall() {
+  clearInterval(llamaInstallTimer);
+  llamaInstallTimer = setInterval(async () => {
+    const d = await fetch("/api/runtime/install-llama/status").then(x => x.json());
+    const row = document.getElementById("llamaInstallProgRow");
+    if (d.status === "downloading") {
+      row.style.display = "flex";
+      const mb = d.total_mb > 0 ? ` — ${d.downloaded_mb} / ${d.total_mb} MB (${d.percent}%)` : "";
+      document.getElementById("llamaInstallStatusText").textContent = `${d.current_file || "Downloading…"}${mb}`;
+      document.getElementById("llamaInstallProgFill").style.width = `${d.percent || 0}%`;
+    } else {
+      clearInterval(llamaInstallTimer);
+      row.style.display = "none";
+      if (d.status === "completed") toast("llama-server installed");
+      else if (d.status === "error") toast("Install failed: " + d.error);
+      refreshStatus();
+    }
+  }, 600);
 }
 
 let dlTimer = null;
@@ -1744,7 +1885,24 @@ async function refreshStatus() {
 
     const hw = st.hardware || {};
     document.getElementById("gpuSummaryLine").textContent =
-      `${hw.gpu_name || "Apple / Local Hardware"}${hw.metal ? " · " + hw.metal : ""}`;
+      `${hw.gpu_name || (IS_WINDOWS ? "Windows Hardware" : "Apple / Local Hardware")}${hw.metal ? " · " + hw.metal : ""}`;
+
+    const isWinBackend = IS_WINDOWS || hw.os === "windows";
+    const llamaRow = document.getElementById("llamaInstallRow");
+    if (isWinBackend && !st.llama_bin) {
+      llamaRow.style.display = "flex";
+      const flSel = document.getElementById("llamaFlavorSel");
+      if (!flSel.dataset.autoSet && hw.recommended_backend) {
+        if (hw.recommended_backend === "cpu") flSel.value = "cpu";
+        else flSel.value = "vulkan";
+        flSel.dataset.autoSet = "1";
+      }
+    } else {
+      llamaRow.style.display = "none";
+    }
+    if (st.runtime_install_status && st.runtime_install_status.status === "downloading") {
+      pollLlamaInstall();
+    }
 
     const catEl = document.getElementById("catalogRows");
     catEl.innerHTML = "";
@@ -1852,6 +2010,10 @@ async function refreshStatus() {
     }
     document.getElementById("autoWakeChk").checked = cfg.auto_wake !== false;
     document.getElementById("globalCmdShiftSChk").checked = cfg.global_cmd_shift_s !== false;
+    if (IS_WINDOWS) {
+      document.getElementById("winCaptureShortcutSel").value = cfg.global_capture_shortcut || "alt+shift+s";
+      document.getElementById("snippingToolHudChk").checked = !!cfg.snipping_tool_hud;
+    }
     if (document.activeElement !== document.getElementById("sleepAcInp")) {
       document.getElementById("sleepAcInp").value = cfg.idle_sleep_ac_min ?? 0;
     }
@@ -1859,16 +2021,17 @@ async function refreshStatus() {
       document.getElementById("sleepBattInp").value = cfg.idle_sleep_batt_min ?? 15;
     }
 
-    const vEng = cfg.voice_engine || "apple";
+    const v = st.voice || {};
+    const vEng = cfg.voice_engine || (IS_WINDOWS ? "windows" : "apple");
     const vLang = cfg.voice_language || "";
-    document.getElementById("voiceEngineSel").value = vEng;
+    document.getElementById("voiceEngineSel").value = (IS_WINDOWS && vEng === "apple") ? "windows" : vEng;
     document.getElementById("voiceLangSel").value = vLang;
     if (document.activeElement !== document.getElementById("tinyasrCmdInp")) {
       document.getElementById("tinyasrCmdInp").value = cfg.tinyasr_cmd || "";
     }
-    const v = st.voice || {};
+    const nativeSpeechLbl = v.native_speech_name || (IS_WINDOWS ? "Windows Speech" : "Apple Speech");
     const vParts = [
-      "Apple Speech: Built-in",
+      `${nativeSpeechLbl}: Built-in`,
       `whisper-cli: ${v.whisper_bin ? "Detected" : "Not installed"}`,
       `tinyasr-cli: ${v.tinyasr_configured ? "Detected" : "Not installed"}`,
       `Cloud Whisper: ${v.cloud_whisper_ready ? "Ready" : "Not configured"}`
@@ -1913,16 +2076,16 @@ async function refreshStatus() {
 
 /* Command Palette */
 const COMMANDS = [
-  {name: "New Chat", kbd: "⌘N", run: () => newChat()},
-  {name: "Capture Screen Area", kbd: "⌘⇧S", run: () => snapMacScreen()},
-  {name: "Pick Window or Display (No Permission)", kbd: "⌘⇧D", run: () => pickMacWindow()},
-  {name: "Go to Chat", kbd: "⌘1", run: () => switchTab("chat")},
-  {name: "Go to Scan", kbd: "⌘2", run: () => switchTab("scan")},
-  {name: "Go to Settings", kbd: "⌘3", run: () => switchTab("settings")},
+  {name: "New Chat", kbd: IS_WINDOWS ? "Ctrl+N" : "⌘N", run: () => newChat()},
+  {name: "Capture Screen Area", kbd: IS_WINDOWS ? "Alt+Shift+S" : "⌘⇧S", run: () => snapMacScreen()},
+  {name: "Pick Window or Display", kbd: IS_WINDOWS ? "Ctrl+Shift+D" : "⌘⇧D", run: () => pickMacWindow()},
+  {name: "Go to Chat", kbd: IS_WINDOWS ? "Ctrl+1" : "⌘1", run: () => switchTab("chat")},
+  {name: "Go to Scan", kbd: IS_WINDOWS ? "Ctrl+2" : "⌘2", run: () => switchTab("scan")},
+  {name: "Go to Settings", kbd: IS_WINDOWS ? "Ctrl+3" : "⌘3", run: () => switchTab("settings")},
   {name: "Toggle Reasoning", kbd: "", run: () => { toggleThink(); toast("Reasoning " + (thinkEnabled ? "on" : "off")); }},
-  {name: "Export Chat as Markdown…", kbd: "⌘E", run: () => exportCurrentChat()},
+  {name: "Export Chat as Markdown…", kbd: IS_WINDOWS ? "Ctrl+E" : "⌘E", run: () => exportCurrentChat()},
   {name: "Release GPU Memory", kbd: "", run: () => freeVram()},
-  {name: "Toggle Sidebar", kbd: "⌘\\", run: () => toggleSidebar()},
+  {name: "Toggle Sidebar", kbd: IS_WINDOWS ? "Ctrl+\\" : "⌘\\", run: () => toggleSidebar()},
 ];
 
 function togglePalette() {
@@ -2044,6 +2207,42 @@ async function toggleGlobalCmdShiftS() {
   toast(enabled ? "Global ⌘⇧S screen capture enabled" : "Global ⌘⇧S disabled (app-only)");
 }
 
+async function changeWinCaptureShortcut() {
+  const shortcut = document.getElementById("winCaptureShortcutSel").value || "alt+shift+s";
+  await fetch("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({global_capture_shortcut: shortcut})
+  });
+  if (window.__LOCALAI_NATIVE__) {
+    const r = await callNative("setGlobalCaptureShortcut", {shortcut});
+    if (r && r.message) { toast(r.message); return; }
+  }
+  toast(shortcut === "off" ? "Global capture shortcut disabled" : `Capture shortcut set to ${shortcut.toUpperCase()}`);
+}
+
+async function toggleSnippingToolHud() {
+  const enabled = document.getElementById("snippingToolHudChk").checked;
+  await fetch("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({snipping_tool_hud: enabled})
+  });
+  if (window.__LOCALAI_NATIVE__) {
+    await callNative("setSnippingToolHud", {enabled});
+  }
+  toast(enabled ? "Snipping Tool auto-HUD enabled" : "Snipping Tool auto-HUD disabled");
+}
+
+async function toggleExplorerMenu() {
+  const enabled = document.getElementById("explorerMenuChk").checked;
+  if (window.__LOCALAI_NATIVE__) {
+    const r = await callNative("setExplorerContextMenu", {enabled});
+    if (r) {
+      document.getElementById("explorerMenuChk").checked = !!r.enabled;
+      toast(r.message || (r.ok ? "Updated Explorer menu" : "Failed"));
+    }
+  }
+}
+
 async function savePowerSettings() {
   const payload = {
     auto_wake: document.getElementById("autoWakeChk").checked,
@@ -2089,16 +2288,16 @@ function toggleVoiceMic() {
       const existing = document.getElementById("askInput").value.trim();
       voicePrefix = existing ? existing + " " : "";
       const cfg = (statusData && statusData.settings) || {};
-      postSwift({
+      postNative({
         action: "voiceStart",
-        engine: cfg.voice_engine || "apple",
+        engine: cfg.voice_engine || (IS_WINDOWS ? "windows" : "apple"),
         language: cfg.voice_language || ""
       });
     } else {
-      postSwift({action: "voiceStop"});
+      postNative({action: "voiceStop"});
     }
   } else {
-    toast("Voice input is available inside the native macOS app");
+    toast("Voice input is available inside the native desktop app");
     voiceRecording = false;
     document.getElementById("askMicBtn").classList.remove("rec");
   }

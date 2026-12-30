@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Zero-dependency local HTTP backend for Local AI on macOS."""
+"""Zero-dependency local HTTP backend for Local AI on macOS and Windows."""
 
 from __future__ import annotations
 
 import argparse
 import atexit
 import base64
+import ctypes
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -22,6 +24,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,19 +44,58 @@ DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 if sys.platform == "darwin":
     DEFAULT_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "LocalAI"
     DEFAULT_LOGS_DIR = Path.home() / "Library" / "Logs" / "LocalAI"
+elif sys.platform == "win32":
+    DEFAULT_SUPPORT_DIR = (
+        Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "LocalAI"
+    )
+    DEFAULT_LOGS_DIR = DEFAULT_SUPPORT_DIR / "Logs"
 else:
     DEFAULT_SUPPORT_DIR = Path.home() / ".local" / "share" / "local-ai-mac"
     DEFAULT_LOGS_DIR = DEFAULT_SUPPORT_DIR / "logs"
 
+DEFAULT_BIN_DIR = DEFAULT_SUPPORT_DIR / "bin"
 DEFAULT_DB_PATH = DEFAULT_SUPPORT_DIR / "docs.db"
 DEFAULT_MODELS_DIR = DEFAULT_SUPPORT_DIR / "models"
 DEFAULT_SETTINGS_PATH = DEFAULT_SUPPORT_DIR / "settings.json"
 LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / "dev.quocanh.localai.plist"
+WIN_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WIN_RUN_REG_NAME = "LocalAI"
 MAX_JSON_BODY_BYTES = 50 * 1024 * 1024
 NATIVE_HELPER_BIN: str = os.environ.get("LOCALAI_NATIVE_HELPER", "").strip()
 _GPU_CACHE_LOCK = threading.Lock()
 _GPU_INFO_STATIC: dict[str, Any] | None = None
 _BATT_CACHE: tuple[float, bool] = (0.0, False)
+
+
+def _subprocess_kwargs(new_group: bool = False) -> dict[str, Any]:
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if new_group:
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        return {"creationflags": flags}
+    return {"start_new_session": True} if new_group else {}
+
+
+def _is_executable_file(path: Path | str) -> bool:
+    p = Path(path)
+    if not p.is_file():
+        return False
+    if sys.platform == "win32":
+        return True
+    return os.access(p, os.X_OK)
+
+
+def _win_launch_at_login_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, WIN_RUN_REG_NAME)
+            return bool(str(val).strip())
+    except Exception:
+        return False
 
 def _gguf_mirrors(repo: str, remote_name: str) -> list[str]:
     return [
@@ -161,15 +204,18 @@ class SettingsStore:
         self._lock = threading.Lock()
 
     def get(self) -> dict[str, Any]:
+        default_voice = "apple" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "whisper")
         defaults: dict[str, Any] = {
             "idle_sleep_ac_min": 0,
             "idle_sleep_batt_min": 15,
             "auto_wake": True,
             "global_cmd_shift_s": True,
+            "global_capture_shortcut": "alt+shift+s",
+            "snipping_tool_hud": False,
             "default_engine": "local",
             "default_gguf_path": "",
             "default_ollama_model": "",
-            "voice_engine": "apple",
+            "voice_engine": default_voice,
             "voice_language": "",
             "whisper_model_path": "",
             "tinyasr_cmd": "",
@@ -182,13 +228,23 @@ class SettingsStore:
                         defaults.update(data)
                 except Exception:
                     pass
-        defaults["launch_at_login"] = LAUNCH_AGENT_PATH.exists()
+        if sys.platform == "win32" and defaults.get("voice_engine") == "apple":
+            defaults["voice_engine"] = "windows"
+        elif sys.platform == "darwin" and defaults.get("voice_engine") == "windows":
+            defaults["voice_engine"] = "apple"
+        if sys.platform == "darwin":
+            defaults["launch_at_login"] = LAUNCH_AGENT_PATH.exists()
+        elif sys.platform == "win32":
+            defaults["launch_at_login"] = _win_launch_at_login_enabled()
+        else:
+            defaults["launch_at_login"] = False
         return defaults
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         cur = self.get()
         allowed = (
-            "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "global_cmd_shift_s", "default_engine",
+            "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "global_cmd_shift_s",
+            "global_capture_shortcut", "snipping_tool_hud", "default_engine",
             "default_gguf_path", "default_ollama_model", "voice_engine", "voice_language",
             "whisper_model_path", "tinyasr_cmd",
         )
@@ -205,8 +261,30 @@ class SettingsStore:
 
 
 def toggle_launch_agent(enabled: bool) -> tuple[bool, str]:
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WIN_RUN_REG_PATH) as key:
+                if not enabled:
+                    try:
+                        winreg.DeleteValue(key, WIN_RUN_REG_NAME)
+                    except FileNotFoundError:
+                        pass
+                    return True, "Launch at Sign-in disabled"
+                exe_path = NATIVE_HELPER_BIN if (NATIVE_HELPER_BIN and Path(NATIVE_HELPER_BIN).is_file()) else ""
+                if not exe_path:
+                    cand = Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "Local AI" / "LocalAI.exe"
+                    if cand.is_file():
+                        exe_path = str(cand)
+                if not exe_path:
+                    return False, "LocalAI.exe path not found."
+                winreg.SetValueEx(key, WIN_RUN_REG_NAME, 0, winreg.REG_SZ, f'"{exe_path}" --background')
+                return True, "Launch at Sign-in enabled (starts silently in System Tray)"
+        except Exception as exc:
+            return False, f"Failed to update Windows startup: {exc}"
     if sys.platform != "darwin":
-        return False, "LaunchAgent is only available on macOS."
+        return False, "Launch at login is only available on macOS and Windows."
     if not enabled:
         if LAUNCH_AGENT_PATH.exists():
             LAUNCH_AGENT_PATH.unlink()
@@ -249,9 +327,75 @@ def notify_macos(title: str, body: str) -> None:
     )
 
 
+def _copy_to_windows_clipboard(text: str) -> bool:
+    """Copy arbitrary Unicode text to the Windows clipboard via Win32 API (64-bit safe)."""
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        GMEM_MOVEABLE = 0x0002
+        CF_UNICODETEXT = 13
+
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = ctypes.c_int
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = ctypes.c_int
+
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        opened = False
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.03)
+        if not opened:
+            return False
+
+        hmem = None
+        try:
+            user32.EmptyClipboard()
+            hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not hmem:
+                return False
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                kernel32.GlobalFree(hmem)
+                return False
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(hmem)
+            if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                kernel32.GlobalFree(hmem)
+                return False
+            hmem = None  # Clipboard owns handle now
+            return True
+        finally:
+            if hmem:
+                kernel32.GlobalFree(hmem)
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
 def copy_to_clipboard(text: str) -> bool:
     if not text:
         return False
+    if sys.platform == "win32":
+        return _copy_to_windows_clipboard(text)
     if sys.platform == "darwin" and shutil.which("pbcopy"):
         subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3.0, check=False)
         return True
@@ -488,14 +632,48 @@ class LocalStore:
             self._conn.commit()
 
     @staticmethod
+    def _extract_docx_text(file_path: Path) -> str:
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paragraphs: list[str] = []
+            for p in root.iter():
+                if p.tag.endswith("}p") or p.tag == "p":
+                    texts = [
+                        (node.text or "")
+                        for node in p.iter()
+                        if (node.tag.endswith("}t") or node.tag == "t") and node.text
+                    ]
+                    if texts:
+                        paragraphs.append("".join(texts))
+            return "\n".join(paragraphs)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _extract_rtf_text(file_path: Path) -> str:
+        try:
+            raw = file_path.read_bytes().decode("latin-1", errors="ignore")
+            raw = re.sub(r"\\par[d]?\b ?", "\n", raw)
+            raw = re.sub(r"\\tab\b ?", "\t", raw)
+            raw = re.sub(r"\\'([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]).decode("cp1252", errors="ignore"), raw)
+            raw = re.sub(r"\\[*]?\\[a-zA-Z]+-?\d* ?", "", raw)
+            raw = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", raw)
+            raw = raw.replace("{", "").replace("}", "")
+            return "\n".join(line.strip() for line in raw.splitlines() if line.strip())
+        except Exception:
+            return ""
+
+    @staticmethod
     def _extract_text(file_path: Path) -> str:
         ext = file_path.suffix.lower()
         if ext == ".pdf":
-            if NATIVE_HELPER_BIN and os.access(NATIVE_HELPER_BIN, os.X_OK):
+            if sys.platform == "darwin" and NATIVE_HELPER_BIN and _is_executable_file(NATIVE_HELPER_BIN):
                 try:
                     res = subprocess.run(
                         [NATIVE_HELPER_BIN, "--extract-pdf", str(file_path)],
-                        capture_output=True, timeout=30, check=False,
+                        capture_output=True, timeout=30, check=False, **_subprocess_kwargs(),
                     )
                     if res.returncode == 0:
                         txt = res.stdout.decode("utf-8", errors="replace")
@@ -503,21 +681,43 @@ class LocalStore:
                             return txt
                 except Exception:
                     pass
+            try:
+                import pypdf  # type: ignore
+
+                reader = pypdf.PdfReader(str(file_path))
+                parts = [p.extract_text() or "" for p in reader.pages]
+                joined = "\n\n".join(t for t in parts if t.strip())
+                if joined.strip():
+                    return joined
+            except Exception:
+                pass
             if shutil.which("pdftotext"):
                 try:
-                    res = subprocess.run(["pdftotext", "-layout", str(file_path), "-"], capture_output=True, timeout=30)
+                    res = subprocess.run(
+                        ["pdftotext", "-layout", str(file_path), "-"],
+                        capture_output=True, timeout=30, **_subprocess_kwargs(),
+                    )
                     if res.returncode == 0:
                         return res.stdout.decode("utf-8", errors="replace")
                 except Exception:
                     return ""
             return ""
+        if ext == ".docx":
+            txt = LocalStore._extract_docx_text(file_path)
+            if txt.strip():
+                return txt
         if ext in (".rtf", ".docx", ".doc") and shutil.which("textutil"):
             try:
-                res = subprocess.run(["textutil", "-convert", "txt", "-stdout", str(file_path)], capture_output=True, timeout=30)
+                res = subprocess.run(
+                    ["textutil", "-convert", "txt", "-stdout", str(file_path)],
+                    capture_output=True, timeout=30, **_subprocess_kwargs(),
+                )
                 if res.returncode == 0:
                     return res.stdout.decode("utf-8", errors="replace")
             except Exception:
                 return ""
+        if ext == ".rtf":
+            return LocalStore._extract_rtf_text(file_path)
         try:
             raw = file_path.read_bytes()
         except Exception:
@@ -733,10 +933,15 @@ class ModelDownloader:
     def _open_with_failover(self, urls: list[str], existing: int):
         """Try primary URL (with optional HF_TOKEN), failing over cleanly on HTTP 429/errors."""
         hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LocalAI/2.4"
+            if sys.platform == "win32"
+            else "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) LocalAI/2.4"
+        )
         last_err: Exception | None = None
         for url in urls:
             for attempt_existing in ([existing, 0] if existing > 0 else [0]):
-                headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) LocalAI/2.2"}
+                headers = {"User-Agent": ua}
                 if hf_token and "huggingface.co" in url:
                     headers["Authorization"] = f"Bearer {hf_token}"
                 if attempt_existing > 0:
@@ -821,6 +1026,17 @@ class ModelDownloader:
                 self._state.update({"status": "error", "error": str(exc)})
 
 
+class _WinSystemPowerStatus(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
 def is_on_battery() -> bool:
     if sys.platform == "darwin" and shutil.which("pmset"):
         try:
@@ -828,6 +1044,14 @@ def is_on_battery() -> bool:
             return "Battery Power" in res.stdout
         except Exception:
             return False
+    if sys.platform == "win32":
+        try:
+            st = _WinSystemPowerStatus()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+                return st.ACLineStatus == 0
+        except Exception:
+            pass
+        return False
     ac = Path("/sys/class/power_supply/ACAD/online")
     if ac.exists():
         try:
@@ -835,6 +1059,164 @@ def is_on_battery() -> bool:
         except Exception:
             pass
     return False
+
+
+class LlamaRuntimeInstaller:
+    """One-click Windows llama-server.exe downloader from official ggml-org/llama.cpp releases."""
+
+    API_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+
+    def __init__(self, bin_dir: Path = DEFAULT_BIN_DIR) -> None:
+        self.bin_dir = Path(bin_dir)
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._state: dict[str, Any] = {
+            "status": "idle", "flavor": "", "release": "", "current_file": "",
+            "downloaded_mb": 0.0, "total_mb": 0.0, "percent": 0.0, "error": "",
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def start(self, flavor: str = "auto") -> tuple[bool, str]:
+        if sys.platform != "win32":
+            return False, "Automatic llama-server installer is for Windows. On macOS, run: brew install llama.cpp"
+        with self._lock:
+            if self._state["status"] == "downloading":
+                return False, "Already installing llama-server…"
+            self._cancel.clear()
+            chosen = (flavor or "auto").strip().lower()
+            self._state = {
+                "status": "downloading", "flavor": chosen, "release": "",
+                "current_file": "Fetching latest llama.cpp release…",
+                "downloaded_mb": 0.0, "total_mb": 0.0, "percent": 2.0, "error": "",
+            }
+        threading.Thread(target=self._run, args=(chosen,), daemon=True).start()
+        return True, "Installing llama-server…"
+
+    @staticmethod
+    def _pick_assets(assets: list[dict[str, Any]], flavor: str, arch: str) -> list[dict[str, Any]]:
+        is_arm = "arm" in arch.lower() or "aarch64" in arch.lower()
+        zips = [a for a in assets if str(a.get("name", "")).lower().endswith(".zip")]
+
+        def find_one(*needles: str) -> dict[str, Any] | None:
+            for a in zips:
+                nm = str(a.get("name", "")).lower()
+                if all(n in nm for n in needles) and not nm.startswith("cudart-"):
+                    return a
+            return None
+
+        if is_arm:
+            a = find_one("win-vulkan", "arm64") or find_one("win-cpu", "arm64") or find_one("win", "arm64")
+            return [a] if a else []
+
+        if flavor == "cuda":
+            main = (
+                find_one("win-cuda-12.4", "x64")
+                or find_one("win-cuda-12", "x64")
+                or find_one("win-cuda", "x64")
+            )
+            if not main:
+                return []
+            out = [main]
+            mname = str(main.get("name", "")).lower()
+            mver = re.search(r"cuda-(\d+\.\d+)", mname)
+            ver_tag = f"cuda-{mver.group(1)}" if mver else "cuda-12"
+            for a in zips:
+                nm = str(a.get("name", "")).lower()
+                if nm.startswith("cudart-") and ver_tag in nm and "x64" in nm:
+                    out.append(a)
+                    break
+            return out
+
+        if flavor == "cpu":
+            a = find_one("win-cpu", "x64") or find_one("win-avx2", "x64")
+            return [a] if a else []
+
+        # Default "auto" / "vulkan": Vulkan works fast on NVIDIA, AMD, and Intel GPUs with ~30 MB download
+        a = find_one("win-vulkan", "x64") or find_one("win-cpu", "x64")
+        return [a] if a else []
+
+    def _run(self, flavor: str) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="localai-llama-"))
+        try:
+            hw = get_hardware_info()
+            arch = str(hw.get("arch") or platform.machine() or "AMD64")
+            if flavor == "auto":
+                flavor = "cpu" if ("arm" in arch.lower() or hw.get("gpu_vendor") == "unknown") else "vulkan"
+            req = urllib.request.Request(
+                self.API_URL,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "LocalAI/2.4"},
+            )
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                rel = json.loads(resp.read().decode("utf-8"))
+            tag = str(rel.get("tag_name") or "")
+            selected = self._pick_assets(rel.get("assets") or [], flavor, arch)
+            if not selected:
+                raise RuntimeError(f"No compatible Windows llama.cpp asset found for {flavor}/{arch}.")
+
+            self.bin_dir.mkdir(parents=True, exist_ok=True)
+            total_assets = len(selected)
+            for idx, asset in enumerate(selected, start=1):
+                if self._cancel.is_set():
+                    with self._lock:
+                        self._state["status"] = "cancelled"
+                    return
+                name = str(asset["name"])
+                url = str(asset["browser_download_url"])
+                zip_path = tmp_dir / name
+                with self._lock:
+                    self._state.update({"release": tag, "current_file": f"Downloading {name} ({idx}/{total_assets})…"})
+                dl_req = urllib.request.Request(url, headers={"User-Agent": "LocalAI/2.4"})
+                with urllib.request.urlopen(dl_req, timeout=60.0) as r:
+                    total_bytes = int(r.headers.get("Content-Length") or asset.get("size") or 0)
+                    downloaded = 0
+                    with open(zip_path, "wb") as out:
+                        while not self._cancel.is_set():
+                            chunk = r.read(256 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            pct = ((idx - 1) + (downloaded / total_bytes if total_bytes > 0 else 0.5)) / total_assets * 90.0
+                            with self._lock:
+                                self._state.update({
+                                    "downloaded_mb": round(downloaded / (1024 * 1024), 1),
+                                    "total_mb": round(total_bytes / (1024 * 1024), 1),
+                                    "percent": round(min(92.0, pct), 1),
+                                })
+                if self._cancel.is_set():
+                    with self._lock:
+                        self._state["status"] = "cancelled"
+                    return
+                with self._lock:
+                    self._state.update({"current_file": f"Extracting {name}…", "percent": 94.0})
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    for member in zf.infolist():
+                        if member.is_dir():
+                            continue
+                        fname = Path(member.filename).name
+                        low = fname.lower()
+                        if low == "llama-server.exe" or low.endswith(".dll"):
+                            dest = self.bin_dir / fname
+                            with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+            if not (self.bin_dir / "llama-server.exe").is_file():
+                raise RuntimeError("llama-server.exe was not found in the downloaded archive.")
+            with self._lock:
+                self._state.update({
+                    "status": "completed", "current_file": f"Installed {tag} ({flavor})",
+                    "percent": 100.0, "error": "",
+                })
+        except Exception as exc:
+            with self._lock:
+                self._state.update({"status": "error", "error": str(exc)})
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class RuntimeState:
@@ -887,7 +1269,23 @@ class RuntimeState:
                 self.stop_llama_server()
 
     def find_llama_server_bin(self) -> str | None:
+        if sys.platform == "win32":
+            local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+            candidates = [
+                DEFAULT_BIN_DIR / "llama-server.exe",
+                APP_DIR / "bin" / "llama-server.exe",
+                APP_DIR.parent / "bin" / "llama-server.exe",
+                local_app / "Programs" / "llama.cpp" / "llama-server.exe",
+                Path.home() / "scoop" / "shims" / "llama-server.exe",
+                Path("C:/Program Files/llama.cpp/llama-server.exe"),
+                Path("C:/ProgramData/chocolatey/bin/llama-server.exe"),
+            ]
+            for c in candidates:
+                if _is_executable_file(c):
+                    return str(c)
+            return shutil.which("llama-server.exe") or shutil.which("llama-server")
         candidates = [
+            DEFAULT_BIN_DIR / "llama-server",
             Path("/Library/NullMoth/ai/llama-server"),
             Path("/Library/NullMoth/ai/bin/llama-server"),
             Path.home() / "Hackintosh-cuda" / "llama-server",
@@ -897,18 +1295,21 @@ class RuntimeState:
             Path("/usr/local/bin/llama-server"),
         ]
         for c in candidates:
-            if c.is_file() and os.access(c, os.X_OK):
+            if _is_executable_file(c):
                 return str(c)
         return shutil.which("llama-server")
 
     def find_gguf_models(self) -> list[dict[str, str]]:
         search_dirs = [
             self.models_dir,
-            Path("/Library/NullMoth/ai/models"),
-            Path.home() / "Hackintosh-cuda" / "models",
             Path.home() / "Models",
             Path.home() / "models",
         ]
+        if sys.platform == "darwin":
+            search_dirs.extend([
+                Path("/Library/NullMoth/ai/models"),
+                Path.home() / "Hackintosh-cuda" / "models",
+            ])
         found: list[dict[str, str]] = []
         seen: set[str] = set()
         for d in search_dirs:
@@ -967,7 +1368,12 @@ class RuntimeState:
     def start_llama_server(self, model_path: str, cpu_only: bool = False, wait_sec: float = 5.0) -> tuple[bool, str]:
         bin_path = self.find_llama_server_bin()
         if not bin_path:
-            return False, "llama-server not found. Install llama.cpp (e.g. brew install llama.cpp) or use Ollama / Cloud."
+            hint = (
+                "Click 'Install llama-server' in Settings → On-Device Engine, or use Ollama / Cloud."
+                if sys.platform == "win32"
+                else "Install llama.cpp (e.g. brew install llama.cpp) or use Ollama / Cloud."
+            )
+            return False, f"llama-server not found. {hint}"
         mpath = Path(model_path).expanduser()
         if not mpath.is_file():
             return False, f"GGUF model not found: {mpath}"
@@ -995,7 +1401,9 @@ class RuntimeState:
         try:
             with self._proc_lock:
                 self.last_server_error = None
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file, start_new_session=True)
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=log_file, **_subprocess_kwargs(new_group=True)
+                )
                 self.llama_proc = proc
                 self.active_gguf = mpath.name
                 self.touch_activity()
@@ -1057,21 +1465,114 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
         return json.loads(resp.read().decode("utf-8"))
 
 
-def get_macos_gpu_info() -> dict[str, Any]:
+def _detect_windows_gpus() -> tuple[str, str, str, str]:
+    """Read Windows GPU name(s) and 64-bit VRAM from Registry (avoids WMI 4 GB overflow)."""
+    gpus: list[tuple[str, int]] = []
+    try:
+        import winreg
+
+        base_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                        name = str(desc).strip()
+                        if not name:
+                            continue
+                        vram_bytes = 0
+                        try:
+                            qv, _ = winreg.QueryValueEx(sub, "HardwareInformation.qwMemorySize")
+                            if isinstance(qv, int) and qv > 0:
+                                vram_bytes = qv
+                        except OSError:
+                            try:
+                                mv, mtype = winreg.QueryValueEx(sub, "HardwareInformation.MemorySize")
+                                if isinstance(mv, int) and mv > 0:
+                                    vram_bytes = mv
+                                elif isinstance(mv, bytes) and len(mv) >= 4:
+                                    vram_bytes = int.from_bytes(mv[:8], "little", signed=False)
+                            except OSError:
+                                pass
+                        gpus.append((name, vram_bytes))
+                except OSError:
+                    continue
+    except Exception:
+        pass
+
+    real_gpus = [g for g in gpus if "microsoft basic" not in g[0].lower()] or gpus
+    if not real_gpus:
+        return f"Windows ({platform.machine() or 'x64'})", "", "unknown", "cpu"
+
+    # Prefer discrete GPU (highest VRAM or NVIDIA/AMD) first
+    real_gpus.sort(key=lambda x: (1 if ("nvidia" in x[0].lower() or "amd" in x[0].lower() or "radeon" in x[0].lower()) else 0, x[1]), reverse=True)
+    parts: list[str] = []
+    top_vram = ""
+    vendor = "unknown"
+    for name, vbytes in real_gpus:
+        vstr = f"{vbytes / (1024**3):.0f} GB" if vbytes >= 1024**3 else (f"{vbytes // (1024**2)} MB" if vbytes >= 1024**2 else "")
+        parts.append(f"{name} ({vstr})" if vstr else name)
+        if not top_vram and vstr:
+            top_vram = vstr
+        low = name.lower()
+        if vendor == "unknown":
+            if "nvidia" in low or "geforce" in low or "rtx" in low or "quadro" in low:
+                vendor = "nvidia"
+            elif "amd" in low or "radeon" in low:
+                vendor = "amd"
+            elif "intel" in low:
+                vendor = "intel"
+            elif "qualcomm" in low or "adreno" in low:
+                vendor = "qualcomm"
+
+    arch = (platform.machine() or "").lower()
+    if "arm" in arch or "aarch64" in arch:
+        rec = "cpu"
+    elif vendor == "nvidia":
+        rec = "cuda"
+    elif vendor in ("amd", "intel"):
+        rec = "vulkan"
+    else:
+        rec = "cpu"
+    return " · ".join(parts), top_vram, vendor, rec
+
+
+def get_hardware_info() -> dict[str, Any]:
     global _GPU_INFO_STATIC, _BATT_CACHE
     with _GPU_CACHE_LOCK:
         if _GPU_INFO_STATIC is None:
-            nullmoth_script = Path("/Library/NullMoth/ai/ai_install.sh")
+            arch = platform.machine() or ""
             info: dict[str, Any] = {
                 "platform": sys.platform,
+                "os": "macos" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "linux"),
+                "arch": arch,
                 "gpu_name": "Unknown GPU",
+                "gpu_vendor": "unknown",
+                "recommended_backend": "cpu",
                 "metal": "",
                 "vram": "",
-                "nullmoth_ai_staged": nullmoth_script.exists(),
+                "nullmoth_ai_staged": Path("/Library/NullMoth/ai/ai_install.sh").exists() if sys.platform == "darwin" else False,
             }
-            if sys.platform != "darwin":
-                info["gpu_name"] = f"Linux host test mode ({os.uname().machine})"
+            if sys.platform == "win32":
+                gpu_name, vram, vendor, rec = _detect_windows_gpus()
+                info["gpu_name"] = gpu_name
+                info["vram"] = vram
+                info["gpu_vendor"] = vendor
+                info["recommended_backend"] = rec
+                info["metal"] = "CUDA / Vulkan" if vendor == "nvidia" else ("Vulkan" if vendor in ("amd", "intel") else "")
+            elif sys.platform != "darwin":
+                info["gpu_name"] = f"Linux ({arch or 'x86_64'})"
             else:
+                info["gpu_vendor"] = "apple"
+                info["recommended_backend"] = "metal"
                 try:
                     res = subprocess.run(["system_profiler", "SPDisplaysDataType", "-json"], capture_output=True, text=True, timeout=5.0)
                     if res.returncode == 0:
@@ -1099,12 +1600,16 @@ def get_macos_gpu_info() -> dict[str, Any]:
         return out
 
 
+get_macos_gpu_info = get_hardware_info
+
+
 def get_full_status(
     store: LocalStore,
     runtime: RuntimeState,
     downloader: ModelDownloader,
     pstore: cloud_client.ProviderStore,
     settings_store: SettingsStore,
+    runtime_installer: LlamaRuntimeInstaller | None = None,
 ) -> dict[str, Any]:
     llama_up = _http_ok(f"{DEFAULT_LLAMA_HOST}/v1/models", timeout=0.8) or _http_ok(f"{DEFAULT_LLAMA_HOST}/health", timeout=0.8)
     ollama_up = _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.8)
@@ -1133,13 +1638,10 @@ def get_full_status(
 
     gguf_files = runtime.find_gguf_models()
     all_model_files: set[str] = set()
-    for d in (
-        runtime.models_dir,
-        Path("/Library/NullMoth/ai/models"),
-        Path.home() / "Hackintosh-cuda" / "models",
-        Path.home() / "Models",
-        Path.home() / "models",
-    ):
+    model_dirs = [runtime.models_dir, Path.home() / "Models", Path.home() / "models"]
+    if sys.platform == "darwin":
+        model_dirs.extend([Path("/Library/NullMoth/ai/models"), Path.home() / "Hackintosh-cuda" / "models"])
+    for d in model_dirs:
         if d.is_dir():
             for fp in d.glob("*.gguf"):
                 try:
@@ -1158,7 +1660,7 @@ def get_full_status(
     ]
 
     return {
-        "hardware": get_macos_gpu_info(),
+        "hardware": get_hardware_info(),
         "llama_server_running": llama_up,
         "llama_managed": runtime.is_managed_running(),
         "llama_bin": runtime.find_llama_server_bin() or "",
@@ -1167,6 +1669,7 @@ def get_full_status(
         "gguf_files": gguf_files,
         "model_catalog": catalog_view,
         "download_status": downloader.get_status(),
+        "runtime_install_status": runtime_installer.get_status() if runtime_installer else {"status": "idle"},
         "ollama_running": ollama_up,
         "ollama_models": ollama_models,
         "ollama_loaded": ollama_loaded,
@@ -1179,18 +1682,28 @@ def get_full_status(
 
 
 def _find_external_bin(names: tuple[str, ...]) -> str:
-    extra_dirs = [
-        DEFAULT_SUPPORT_DIR / "bin",
-        Path.home() / ".local" / "bin",
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
-    ]
+    if sys.platform == "win32":
+        expanded = tuple(n if n.lower().endswith(".exe") else f"{n}.exe" for n in names) + names
+        extra_dirs = [
+            DEFAULT_BIN_DIR,
+            APP_DIR / "bin",
+            Path.home() / "scoop" / "shims",
+            Path("C:/ProgramData/chocolatey/bin"),
+        ]
+    else:
+        expanded = names
+        extra_dirs = [
+            DEFAULT_BIN_DIR,
+            Path.home() / ".local" / "bin",
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+        ]
     for d in extra_dirs:
-        for name in names:
+        for name in expanded:
             cand = d / name
-            if cand.is_file() and os.access(cand, os.X_OK):
+            if _is_executable_file(cand):
                 return str(cand)
-    for name in names:
+    for name in expanded:
         found = shutil.which(name)
         if found:
             return found
@@ -1203,10 +1716,13 @@ def find_whisper_models(models_dir: Path) -> list[dict[str, str]]:
         DEFAULT_MODELS_DIR,
         Path.home() / "Models",
         Path.home() / "models",
-        Path.home() / ".local" / "share" / "whisper",
-        Path("/opt/homebrew/share/whisper-cpp"),
-        Path("/usr/local/share/whisper-cpp"),
     ]
+    if sys.platform != "win32":
+        search_dirs.extend([
+            Path.home() / ".local" / "share" / "whisper",
+            Path("/opt/homebrew/share/whisper-cpp"),
+            Path("/usr/local/share/whisper-cpp"),
+        ])
     found: list[dict[str, str]] = []
     seen: set[str] = set()
     for d in search_dirs:
@@ -1239,6 +1755,9 @@ def get_voice_status(
     cloud_whisper = any(p.get("preset") in ("openai", "groq") and p.get("api_key") for p in providers)
     return {
         "apple_available": sys.platform == "darwin",
+        "windows_available": sys.platform == "win32",
+        "native_speech_available": sys.platform in ("darwin", "win32"),
+        "native_speech_name": "Apple Speech" if sys.platform == "darwin" else ("Windows Speech" if sys.platform == "win32" else ""),
         "whisper_bin": whisper_bin,
         "whisper_models": whisper_models,
         "tinyasr_bin": tinyasr_bin,
@@ -1268,16 +1787,21 @@ def transcribe_voice_wav(
         if chosen == "whisper":
             wbin = _find_external_bin(("whisper-cli", "whisper-cpp"))
             if not wbin:
-                return False, "whisper-cli not found. Install it externally (e.g. brew install whisper-cpp)."
+                hint = (
+                    "Place whisper-cli.exe in %LOCALAPPDATA%\\LocalAI\\bin or PATH."
+                    if sys.platform == "win32"
+                    else "Install it externally (e.g. brew install whisper-cpp)."
+                )
+                return False, f"whisper-cli not found. {hint}"
             model_override = str(cfg.get("whisper_model_path", "")).strip()
             models = find_whisper_models(runtime.models_dir)
             model_path = model_override if (model_override and Path(model_override).expanduser().is_file()) else (models[0]["path"] if models else "")
             if not model_path:
-                return False, "No whisper ggml-*.bin model found. Place one in ~/Library/Application Support/LocalAI/models/."
+                return False, f"No whisper ggml-*.bin model found. Place one in {DEFAULT_MODELS_DIR}."
             cmd = [wbin, "-m", model_path, "-f", str(wav), "--no-timestamps", "-nt"]
             if lang:
                 cmd.extend(["-l", lang.split("-")[0].lower()])
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False, **_subprocess_kwargs())
             text = res.stdout.strip()
             if res.returncode == 0 and text:
                 return True, text
@@ -1287,7 +1811,7 @@ def transcribe_voice_wav(
         if chosen == "tinyasr":
             custom_cmd = str(cfg.get("tinyasr_cmd", "")).strip()
             if custom_cmd:
-                parts = shlex.split(custom_cmd)
+                parts = shlex.split(custom_cmd, posix=(sys.platform != "win32"))
                 if not parts:
                     return False, "Empty tinyasr-cli command."
                 short_lang = lang.split("-")[0].lower() if lang else ""
@@ -1295,19 +1819,19 @@ def transcribe_voice_wav(
                 cmd = [p.replace("{wav}", str(wav)).replace("{lang}", short_lang) for p in parts]
                 if not has_wav:
                     cmd.append(str(wav))
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False, **_subprocess_kwargs())
             else:
                 tbin = _find_external_bin(("tinyasr-cli", "tinyasr"))
                 if not tbin:
-                    return False, "tinyasr-cli not found. Build/install your external CLI in ~/.local/bin or set its command in Settings."
+                    return False, f"tinyasr-cli not found. Place it in {DEFAULT_BIN_DIR} or set its command in Settings."
                 cmd = [tbin, str(wav)]
                 if lang:
                     lang_cmd = [tbin, "--lang", lang.split("-")[0].lower(), str(wav)]
-                    res = subprocess.run(lang_cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                    res = subprocess.run(lang_cmd, capture_output=True, text=True, timeout=60.0, check=False, **_subprocess_kwargs())
                     if res.returncode != 0 and not res.stdout.strip():
-                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False, **_subprocess_kwargs())
                 else:
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False, **_subprocess_kwargs())
             text = res.stdout.strip()
             if res.returncode == 0 and text:
                 return True, text
@@ -1384,8 +1908,22 @@ def capture_macos_clipboard_image() -> tuple[bool, str]:
 
 
 def normalize_image_file_to_data_url(fpath: Path) -> str:
-    """Convert any image file (JPEG/HEIC/TIFF/WebP/PNG) to a resized PNG data URL."""
+    """Convert any image file (JPEG/HEIC/TIFF/WebP/PNG/BMP) to a resized PNG data URL."""
     ext = fpath.suffix.lower()
+    if sys.platform == "win32" and NATIVE_HELPER_BIN and _is_executable_file(NATIVE_HELPER_BIN):
+        fd, tmp_png = tempfile.mkstemp(suffix=".png", prefix="localai-img-")
+        os.close(fd)
+        try:
+            res = subprocess.run(
+                [NATIVE_HELPER_BIN, "--normalize-image", str(fpath), tmp_png],
+                capture_output=True, timeout=20.0, check=False, **_subprocess_kwargs(),
+            )
+            if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
+                b64 = base64.b64encode(Path(tmp_png).read_bytes()).decode("ascii")
+                return f"data:image/png;base64,{b64}"
+        finally:
+            if os.path.exists(tmp_png):
+                os.remove(tmp_png)
     if sys.platform == "darwin" and shutil.which("sips"):
         fd, tmp_png = tempfile.mkstemp(suffix=".png", prefix="localai-img-")
         os.close(fd)
@@ -1402,7 +1940,7 @@ def normalize_image_file_to_data_url(fpath: Path) -> str:
                 os.remove(tmp_png)
     mime_map = {
         ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-        ".webp": "image/webp", ".gif": "image/gif", ".heic": "image/heic", ".tiff": "image/tiff",
+        ".webp": "image/webp", ".gif": "image/gif", ".heic": "image/heic", ".tiff": "image/tiff", ".bmp": "image/bmp",
     }
     mime = mime_map.get(ext, "image/png")
     b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
@@ -1417,12 +1955,12 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
         out_prefix = str(Path(tmp_dir) / "page")
         out_png = Path(f"{out_prefix}.png")
 
-        # Prefer native macOS PDFKit helper (zero Poppler dependency, crisp multi-page rendering)
-        if NATIVE_HELPER_BIN and os.access(NATIVE_HELPER_BIN, os.X_OK):
+        # Prefer native OS helper (macOS PDFKit or Windows WinRT Windows.Data.Pdf)
+        if NATIVE_HELPER_BIN and _is_executable_file(NATIVE_HELPER_BIN):
             try:
                 res = subprocess.run(
                     [NATIVE_HELPER_BIN, "--render-pdf", str(pdf_path), str(max(1, page)), str(out_png)],
-                    capture_output=True, text=True, timeout=30.0, check=False,
+                    capture_output=True, text=True, timeout=30.0, check=False, **_subprocess_kwargs(),
                 )
                 if res.returncode == 0 and out_png.exists():
                     pages = 1
@@ -1437,7 +1975,7 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
 
         pages = 1
         if shutil.which("pdfinfo"):
-            info = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=5.0)
+            info = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=5.0, **_subprocess_kwargs())
             for line in info.stdout.splitlines():
                 if line.startswith("Pages:"):
                     pages = max(1, int(line.split(":", 1)[1].strip()))
@@ -1445,12 +1983,12 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
         if shutil.which("pdftoppm"):
             subprocess.run(
                 ["pdftoppm", "-png", "-r", "180", "-f", str(page), "-l", str(page), "-singlefile", str(pdf_path), out_prefix],
-                capture_output=True, timeout=30.0, check=False,
+                capture_output=True, timeout=30.0, check=False, **_subprocess_kwargs(),
             )
         elif sys.platform == "darwin" and shutil.which("sips"):
             subprocess.run(["sips", "-s", "format", "png", str(pdf_path), "--out", str(out_png)], capture_output=True, timeout=20.0, check=False)
         if not out_png.exists():
-            return False, "PDF rendering requires macOS PDFKit or pdftoppm.", pages
+            return False, "PDF rendering requires native OS PDF support or pdftoppm.", pages
         _resize_png_with_sips(str(out_png))
         b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
         return True, f"data:image/png;base64,{b64}", pages
@@ -1565,6 +2103,7 @@ def make_handler(
     downloader: ModelDownloader,
     pstore: cloud_client.ProviderStore,
     settings_store: SettingsStore,
+    runtime_installer: LlamaRuntimeInstaller | None = None,
     auth_token: str = "",
     listen_port: int = DEFAULT_PORT,
 ):
@@ -1655,7 +2194,11 @@ def make_handler(
                 return
 
             if path == "/api/status":
-                self._send_json(get_full_status(store, runtime, downloader, pstore, settings_store))
+                self._send_json(get_full_status(store, runtime, downloader, pstore, settings_store, runtime_installer))
+                return
+
+            if path == "/api/runtime/install-llama/status":
+                self._send_json(runtime_installer.get_status() if runtime_installer else {"status": "idle"})
                 return
 
             if path == "/api/settings":
@@ -1758,7 +2301,23 @@ def make_handler(
             if path == "/api/system/launch-agent":
                 body = self._read_json()
                 ok, msg = toggle_launch_agent(bool(body.get("enabled", False)))
-                self._send_json({"ok": ok, "message": msg, "launch_at_login": LAUNCH_AGENT_PATH.exists()})
+                active = LAUNCH_AGENT_PATH.exists() if sys.platform == "darwin" else _win_launch_at_login_enabled()
+                self._send_json({"ok": ok, "message": msg, "launch_at_login": active})
+                return
+
+            if path == "/api/runtime/install-llama":
+                if runtime_installer is None:
+                    self._send_json({"ok": False, "message": "Runtime installer unavailable"})
+                    return
+                b = self._read_json()
+                ok, msg = runtime_installer.start(str(b.get("flavor", "auto")))
+                self._send_json({"ok": ok, "message": msg})
+                return
+
+            if path == "/api/runtime/install-llama/cancel":
+                if runtime_installer is not None:
+                    runtime_installer.cancel()
+                self._send_json({"ok": True})
                 return
 
             if path == "/api/providers":
@@ -2263,7 +2822,7 @@ def make_handler(
 
 def main() -> int:
     global NATIVE_HELPER_BIN
-    parser = argparse.ArgumentParser(description="Local AI macOS backend")
+    parser = argparse.ArgumentParser(description="Local AI backend (macOS & Windows)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", type=str, default=str(DEFAULT_DB_PATH))
     parser.add_argument("--models-dir", type=str, default=str(DEFAULT_MODELS_DIR))
@@ -2281,6 +2840,7 @@ def main() -> int:
     settings_store = SettingsStore(Path(args.settings))
     runtime = RuntimeState(Path(args.models_dir), settings_store)
     downloader = ModelDownloader(Path(args.models_dir))
+    runtime_installer = LlamaRuntimeInstaller(DEFAULT_BIN_DIR)
     pstore = cloud_client.ProviderStore(Path(args.providers))
 
     cleaned = threading.Event()
@@ -2290,16 +2850,20 @@ def main() -> int:
             return
         cleaned.set()
         downloader.cancel()
+        runtime_installer.cancel()
         runtime.shutdown()
         store.close()
 
     atexit.register(_cleanup)
     signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_a: sys.exit(0))
 
     server = ThreadingHTTPServer(
         ("127.0.0.1", args.port),
         make_handler(
             store, runtime, downloader, pstore, settings_store,
+            runtime_installer=runtime_installer,
             auth_token=args.token.strip(), listen_port=args.port,
         ),
     )

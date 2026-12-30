@@ -1,47 +1,62 @@
-# Local AI for macOS
+# Local AI (macOS & Windows 10/11)
 
-A clean, native, privacy-first AI app for **macOS** (Universal `arm64` + `x86_64`, macOS 14–26 Tahoe). Run models privately on-device with `llama.cpp` or Ollama, and switch to any cloud provider when you want extra power.
+A clean, native, privacy-first AI app for **macOS** (Universal `arm64` + `x86_64`, macOS 14–26 Tahoe) and **Windows 10 & Windows 11** (`x64` + `arm64`). Run models privately on-device with `llama.cpp` or Ollama, and switch to any cloud provider when you want extra power.
 
 ## Highlights
-- **Truly Native macOS Experience:** Built with modular AppKit (`macos/*.swift`), a real unified `NSToolbar` with native window dragging & Liquid Glass chrome on macOS 26 Tahoe, a draggable Spotlight-style floating HUD (`NSGlassEffectView`), live System Accent Color sync, native `NSOpenPanel`/`NSSavePanel` sheets, native `PDFKit`, `SMAppService` Login Item, and `UNUserNotificationCenter` notifications.
-- **Native In-Process Screen Capture (`ScreenCaptureKit`):**
-  - Drag-select any screen region via an in-process fullscreen crosshair overlay (`SCScreenshotManager`), OR
-  - **Pick Window / Display (`⌘⇧D`)** via Apple's native Control Center `SCContentSharingPicker` — requires **zero permanent Screen Recording permission**.
-  - Persistent local code-signing helper (`scripts/setup-dev-cert.sh`) keeps macOS TCC permissions intact across rebuilds.
+- **Truly Native macOS Experience (`macos/*.swift`):** Built with modular AppKit (`NSToolbar`, Liquid Glass on macOS 26 Tahoe, `NSGlassEffectView` floating HUD, live System Accent Color sync, `ScreenCaptureKit` + `SCContentSharingPicker`, native `PDFKit`, `SFSpeechRecognizer`, `SMAppService` Login Item, `NSServices`, and `UNUserNotificationCenter`).
+- **Truly Native Windows 10 & 11 Experience (`windows/LocalAI/*.cs`):** Built with C# .NET 8, WPF + Win32 DWM/PInvoke, Edge WebView2, and WinRT:
+  - **Windows 11:** Real Mica main window, Acrylic floating HUD, native Rounded Corners, native Snap Layouts on Maximize hover, and Segoe UI Variable + Segoe Fluent Icons.
+  - **Windows 10 (1903–22H2):** Immersive Dark Mode titlebar, Acrylic floating HUD, crisp Aero Snap, and Segoe UI + Segoe MDL2 Assets.
+  - **Zero Prerequisites:** Bundles official Python 3.12 Embeddable + `pypdf` and self-contained .NET 8 runtime (with automatic WebView2 check in setup), plus **one-click `llama-server.exe` GPU runtime install** (Vulkan for NVIDIA/AMD/Intel, NVIDIA CUDA 12, or CPU) right inside Settings.
+  - **Native Windows Integrations:** Per-Monitor DPI v2 multi-monitor freeze-frame screen capture overlay, live Window & Display Picker, native WinRT `Windows.Data.Pdf` rendering, built-in Windows Speech Recognition + WinMM 16 kHz WAV recording, System Tray + Windows Toast notifications, Launch at Sign-in, Windows Explorer right-click menu (`Scan / Explain / Add Folder`), and `localai://` URI protocol.
 - **System-Wide Shortcuts:**
-  - `⌘⇧S` (`Win+Shift+S`) — Capture any screen area straight into the floating HUD with one-click OCR / Explain / Code / Table actions
-  - `⌘⌥Space` — Quick Ask floating panel over any app (remembers dragged position, multi-monitor aware, non-activating over full-screen spaces)
-  - `⌘⇧D` — Pick Window or Display into HUD (no Screen Recording permission needed)
-  - `⌘⇧⌥O` — Scan any region of your screen directly to your clipboard
-  - `⌘⇧⌥W` — Writing Tools (Proofread, Rewrite, Concise, Summarize, Translate, Explain)
-  - `⌘⇧⌥E` — Capture a region of your screen and ask about it in the HUD
-- **Right-Click Services Everywhere:** Select text in Notes, Mail, Safari, Pages, or any editor → **Services → Local AI** to proofread, rewrite, shorten, translate, summarize, or explain. Right-click images, PDFs, or folders in Finder to scan or add to **My Files**.
-- **Voice Input & Automation:** Built-in Apple on-device Speech Recognition (`SFSpeechRecognizer`) by default, plus optional runtime detection of user-installed external CLIs (`whisper-cli` / `tinyasr-cli`) or Cloud Whisper (nothing extra linked or bundled—100% MIT). Includes Menu Bar mode, Login Item (`SMAppService`), and `localai://` URL actions for Apple Shortcuts.
-- **On-Device + Optional Cloud:** Works with local `llama-server` (Apple Silicon Metal, Intel, or NVIDIA/Metal) and Ollama with automatic GPU idle sleep, plus optional **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, Groq, or any OpenAI-compatible API**.
-- **My Files (Offline Unicode Search):** Index local folders of notes, PDFs (via native macOS `PDFKit`), and documents in SQLite FTS5 for instant private retrieval with zero cloud upload.
+  | Action | macOS | Windows 10 & 11 |
+  |---|---|---|
+  | **Capture Screen Area → Floating HUD** | `⌘⇧S` (`Win+Shift+S`) | `Alt+Shift+S` *(configurable in Settings)* |
+  | **Quick Ask Floating HUD** | `⌘⌥Space` | `Ctrl+Alt+Space` |
+  | **Pick Window or Display → HUD** | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
+  | **Scan Area Directly to Clipboard** | `⌘⇧⌥O` | `Ctrl+Alt+Shift+O` |
+  | **Writing Tools (Selected Text)** | `⌘⇧⌥W` | `Ctrl+Alt+Shift+W` |
+  | **Visual Intelligence (Ask About Screen)** | `⌘⇧⌥E` | `Ctrl+Alt+Shift+E` |
+  | **Windows Snipping Tool Auto-HUD** | — | Optional toggle in Settings (`Win+Shift+S` → HUD) |
+- **On-Device + Optional Cloud:** Works with local `llama-server` (Apple Metal, NVIDIA CUDA, Vulkan on NVIDIA/AMD/Intel, or CPU) and Ollama with automatic GPU idle sleep, plus optional **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, Groq, or any OpenAI-compatible API**.
+- **My Files (Offline Unicode Search):** Index local folders of notes, PDFs, `.docx`, `.rtf`, and source code in SQLite FTS5 for instant private retrieval with zero cloud upload.
 
 ## Install
+
+### Windows 10 & Windows 11
+1. Download **`LocalAI-Windows-x64-Setup.exe`** (or **`arm64`** for Snapdragon/ARM PCs, or **`Portable.zip`** for zero-install) from [GitHub Releases](https://github.com/cauvang32/local-ai-mac/releases).
+2. Run the installer (installs per-user with no admin UAC prompt required).
+3. Open **Local AI** → **Settings** → click **Install** next to *Install llama-server Runtime* and download an on-device model (or add a cloud API key).
+
+### macOS (14–26 Tahoe, Universal `arm64` + `x86_64`)
 1. Download **`LocalAI-macOS-Universal.dmg`** from [GitHub Releases](https://github.com/cauvang32/local-ai-mac/releases).
 2. Drag **Local AI.app** into `/Applications`, then allow the app on first launch:
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Local AI.app"
    ```
-3. Open **Local AI** → open **Settings** to download an on-device model (or add a cloud API key).
+3. Open **Local AI** → **Settings** to download an on-device model (or add a cloud API key).
 
-## Build from Source (Recommended for Persistent macOS Permissions)
-Requires Xcode Command Line Tools on macOS 14+:
+## Build from Source
+
+### macOS
 ```bash
-# Optional (recommended once): create a persistent local code-signing cert in Login Keychain
-# so macOS keeps Screen Recording & Microphone permissions across rebuilds
+# Optional (recommended once): persistent local cert keeps Screen Recording & Mic permissions across rebuilds
 bash scripts/setup-dev-cert.sh
-
 bash scripts/build-dmg.sh
-```
-Or install directly to `/Applications`:
-```bash
+# Or install directly to /Applications:
 bash install-mac.sh
 ```
-Pushing a `v*` tag triggers GitHub Actions (`macos-26`) to compile the Universal2 binary, verify the backend, and publish `.dmg`, `.zip`, and `SHA256SUMS.txt`.
+
+### Windows 10 / 11
+Requires .NET 8 SDK, Python 3.12+, and Inno Setup 6 (for the `.exe` installer):
+```powershell
+.\scripts\build-windows.ps1 -Arch x64
+# Optional portable-only build without Inno Setup:
+.\scripts\build-windows.ps1 -Arch x64 -SkipInstaller
+```
+
+Pushing a `v*` tag triggers both GitHub Actions workflows (`macos-26` + `windows-latest`) to build, self-test, sign (when configured), and publish Universal macOS `.dmg`/`.zip` and Windows `x64` + `arm64` installers & portable ZIPs together.
 
 ## License
 MIT

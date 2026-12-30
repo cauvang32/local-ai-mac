@@ -23,6 +23,7 @@ final class NativeBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         let bootstrapJS = """
         (function() {
           window.__LOCALAI_NATIVE__ = true;
+          window.__LOCALAI_PLATFORM__ = "macos";
           window.__LOCALAI_TOKEN__ = "\(safeToken)";
           const origFetch = window.fetch.bind(window);
           window.fetch = function(input, init) {

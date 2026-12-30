@@ -1,0 +1,311 @@
+name: Build Windows 10 & 11 Native App (x64 + arm64)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-windows-backend:
+    name: Validate Backend & Windows-Native Python Self-Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pypdf for PDF indexing test
+        run: python -m pip install --no-deps pypdf
+
+      - name: Run backend, cloud client, DXGI/Registry GPU, Win32 clipboard, docx/rtf/pdf, and FTS5 tests
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          python -m py_compile backend.py cloud_client.py scripts/make-ico.py
+          @'
+          import json, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
+          from pathlib import Path
+          import backend, cloud_client
+
+          assert sys.platform == "win32"
+
+          # 1. Anthropic consecutive role merge
+          _, _, payload = cloud_client.build_anthropic_payload(
+              {"base_url": "https://api.anthropic.com/v1/messages", "model": "claude-sonnet-4-5", "api_key": "k"},
+              [{"role": "user", "content": "Hello"}, {"role": "user", "content": "World"}],
+          )
+          assert len(payload["messages"]) == 1 and "World" in payload["messages"][0]["content"]
+
+          # 2. Windows hardware & battery detection (must not call os.uname)
+          hw = backend.get_hardware_info()
+          assert hw["os"] == "windows" and hw["gpu_name"]
+          _ = backend.is_on_battery()
+
+          # 3. Win32 Unicode clipboard copy (ASCII + Vietnamese)
+          assert backend.copy_to_clipboard("Local AI — trí tuệ nhân tạo cục bộ")
+
+          tmp = tempfile.mkdtemp(prefix="ci_win_localai_")
+          proc = None
+          tok = "ci-win-secret-token"
+          try:
+              db_path = Path(tmp) / "docs.db"
+              docs_dir = Path(tmp) / "docs"
+              docs_dir.mkdir()
+              (docs_dir / "code.rs").write_text("tokio::select! { _ = a => {}, _ = b => {} }\n", encoding="utf-8")
+              (docs_dir / "viet.md").write_text("Xin chào trí tuệ nhân tạo cục bộ trên Windows 11\n", encoding="utf-8")
+              (docs_dir / "note.rtf").write_text(r"{\rtf1\ansi Hello \b Windows\b0\par Second line}", encoding="utf-8")
+
+              # Create a minimal valid .docx archive
+              with zipfile.ZipFile(docs_dir / "sample.docx", "w") as zf:
+                  zf.writestr(
+                      "word/document.xml",
+                      '<?xml version="1.0" encoding="UTF-8"?>'
+                      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                      '<w:body><w:p><w:r><w:t>Quarterly Windows Native Roadmap</w:t></w:r></w:p></w:body></w:document>',
+                  )
+
+              proc = subprocess.Popen(
+                  [sys.executable, "backend.py", "--port", "11498", "--db", str(db_path),
+                   "--models-dir", tmp, "--providers", str(Path(tmp) / "providers.json"),
+                   "--settings", str(Path(tmp) / "settings.json"), "--token", tok, "--watch-stdin"],
+                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              )
+              for _ in range(40):
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:11498/api/health", timeout=1) as r:
+                          if r.status == 200:
+                              break
+                  except Exception:
+                      time.sleep(0.2)
+
+              # Reject unauthorized API call
+              try:
+                  urllib.request.urlopen("http://127.0.0.1:11498/api/status", timeout=2)
+                  raise AssertionError("Expected 403 without token")
+              except urllib.error.HTTPError as e:
+                  assert e.code == 403
+
+              hdrs = {"X-LocalAI-Token": tok}
+              with urllib.request.urlopen("http://127.0.0.1:11498/", timeout=2) as r:
+                  assert r.status == 200 and b"<title>Local AI" in r.read()
+              with urllib.request.urlopen("http://127.0.0.1:11498/hud", timeout=2) as r:
+                  assert r.status == 200 and b"Local AI HUD" in r.read()
+
+              req = urllib.request.Request(
+                  "http://127.0.0.1:11498/api/docs/add-folder",
+                  data=json.dumps({"path": str(docs_dir)}).encode("utf-8"),
+                  headers={"Content-Type": "application/json", **hdrs},
+              )
+              with urllib.request.urlopen(req, timeout=8) as r:
+                  assert json.loads(r.read().decode())["counts"]["indexed"] == 4
+
+              for query, expected_suffix in [
+                  ("tokio::select!", "code.rs"),
+                  ("trí tuệ", "viet.md"),
+                  ("Roadmap", "sample.docx"),
+                  ("Second line", "note.rtf"),
+              ]:
+                  req_s = urllib.request.Request(
+                      "http://127.0.0.1:11498/api/docs/search?q=" + urllib.parse.quote(query), headers=hdrs
+                  )
+                  with urllib.request.urlopen(req_s, timeout=4) as r:
+                      hits = json.loads(r.read().decode())["hits"]
+                      assert hits and hits[0]["file_path"].endswith(expected_suffix), (query, hits)
+
+              # Verify --watch-stdin clean shutdown on parent pipe EOF
+              assert proc.stdin is not None
+              proc.stdin.close()
+              rc = proc.wait(timeout=6)
+              assert rc == 0, f"Unexpected exit code on stdin EOF: {rc}"
+              proc = None
+              print("CI_WINDOWS_BACKEND_SELFTEST_OK")
+          finally:
+              if proc is not None:
+                  proc.terminate()
+                  proc.wait(timeout=3)
+              shutil.rmtree(tmp, ignore_errors=True)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-windows:
+    name: Build Windows Native (${{ matrix.arch }})
+    needs: test-windows-backend
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ x64, arm64 ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Decode Authenticode signing certificate (if configured)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX)) {
+            Write-Host "WINDOWS_CERT_PFX secret not set; building unsigned Windows artifacts."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "localai-win-cert.pfx"
+          [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          "WIN_CERT_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Windows ${{ matrix.arch }} Portable ZIP and Inno Setup Installer
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ver = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME.Substring(1) } else { (Get-Content VERSION -Raw).Trim() }
+          $params = @{
+            Arch    = "${{ matrix.arch }}"
+            Version = $ver
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:WIN_CERT_PFX_PATH)) {
+            $params["CertPfx"] = $env:WIN_CERT_PFX_PATH
+            $params["CertPassword"] = $env:WINDOWS_CERT_PASSWORD
+          }
+          & .\scripts\build-windows.ps1 @params
+
+      - name: Smoke-test native LocalAI.exe CLI helpers (--render-pdf & --normalize-image)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          @'
+          import os, struct, subprocess, tempfile, zlib
+          from pathlib import Path
+
+          exe = Path("build/win-x64/stage/LocalAI.exe").resolve()
+          assert exe.is_file(), f"Missing {exe}"
+          tmp = Path(tempfile.mkdtemp(prefix="ci_win_smoke_"))
+
+          # 1. Smoke-test --normalize-image (2000x1000 PNG -> <= 1600px PNG)
+          def write_solid_png(path: Path, w: int, h: int) -> None:
+              def chunk(t: bytes, d: bytes) -> bytes:
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+              row = b"\x00" + b"\x20\x80\xff" * w
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              idat = zlib.compress(row * h, 1)
+              path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+          big_png = tmp / "big.png"
+          norm_png = tmp / "norm.png"
+          write_solid_png(big_png, 2000, 1000)
+          r1 = subprocess.run([str(exe), "--normalize-image", str(big_png), str(norm_png)], capture_output=True, text=True, timeout=30)
+          assert r1.returncode == 0, f"--normalize-image failed: {r1.returncode} {r1.stderr}"
+          raw = norm_png.read_bytes()
+          assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+          nw, nh = struct.unpack(">II", raw[16:24])
+          assert nw == 1600 and nh == 800, f"Unexpected normalized dims: {nw}x{nh}"
+
+          # 2. Smoke-test --render-pdf via WinRT Windows.Data.Pdf
+          objs = [
+              b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+              b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+              b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] >>\nendobj\n",
+          ]
+          pdf = bytearray(b"%PDF-1.4\n")
+          offs = []
+          for o in objs:
+              offs.append(len(pdf))
+              pdf.extend(o)
+          xref = len(pdf)
+          pdf.extend(f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode())
+          for off in offs:
+              pdf.extend(f"{off:010d} 00000 n \n".encode())
+          pdf.extend(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+
+          sample_pdf = tmp / "sample.pdf"
+          rendered_png = tmp / "page1.png"
+          sample_pdf.write_bytes(bytes(pdf))
+          r2 = subprocess.run([str(exe), "--render-pdf", str(sample_pdf), "1", str(rendered_png)], capture_output=True, text=True, timeout=30)
+          assert r2.returncode == 0, f"--render-pdf failed: {r2.returncode} {r2.stderr}"
+          assert r2.stdout.strip() == "1", f"Expected 1 page, got: {r2.stdout!r}"
+          assert rendered_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+          # 3. Verify bundled embedded Python + pypdf works
+          embed_py = Path("build/win-x64/stage/resources/python/python.exe").resolve()
+          r3 = subprocess.run([str(embed_py), "-c", "import sqlite3, pypdf; print('EMBED_OK')"], capture_output=True, text=True, timeout=15)
+          assert r3.returncode == 0 and "EMBED_OK" in r3.stdout, f"Embedded python check failed: {r3.stdout} {r3.stderr}"
+
+          print("CI_WINDOWS_NATIVE_SMOKE_OK")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clean up temporary certificate
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WIN_CERT_PFX_PATH) -and (Test-Path $env:WIN_CERT_PFX_PATH)) {
+            Remove-Item $env:WIN_CERT_PFX_PATH -Force
+          }
+
+      - name: Upload Windows ${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAI-Windows-${{ matrix.arch }}
+          path: |
+            dist/LocalAI-Windows-${{ matrix.arch }}-Setup.exe
+            dist/LocalAI-Windows-${{ matrix.arch }}-Portable.zip
+            dist/SHA256SUMS-windows-${{ matrix.arch }}.txt
+          retention-days: 14
+
+  publish-windows-release:
+    name: Publish Windows Release Assets (on tag push)
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+
+    steps:
+      - name: Download Windows x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: LocalAI-Windows-x64
+          path: release-files
+
+      - name: Download Windows arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: LocalAI-Windows-arm64
+          path: release-files
+
+      - name: Merge Windows SHA256SUMS
+        shell: pwsh
+        run: |
+          Get-Content release-files\SHA256SUMS-windows-*.txt | Set-Content release-files\SHA256SUMS-windows.txt -Encoding ASCII
+          Remove-Item release-files\SHA256SUMS-windows-x64.txt, release-files\SHA256SUMS-windows-arm64.txt -Force
+
+      - name: Attach Windows assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/LocalAI-Windows-x64-Setup.exe
+            release-files/LocalAI-Windows-x64-Portable.zip
+            release-files/LocalAI-Windows-arm64-Setup.exe
+            release-files/LocalAI-Windows-arm64-Portable.zip
+            release-files/SHA256SUMS-windows.txt

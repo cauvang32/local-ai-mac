@@ -43,6 +43,14 @@
   body.native-app { background: transparent; }
   body.native-app .bar { display: none; }
   body.window-inactive { opacity: 0.92; }
+  body.platform-windows {
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  body.platform-windows code,
+  body.platform-windows .code-head,
+  body.platform-windows .code-wrap pre {
+    font-family: "Cascadia Code", "Consolas", monospace;
+  }
 
   button, select, .pills, .foot, .bar, .thumb-row { -webkit-user-select: none; user-select: none; }
   ::-webkit-scrollbar { width: 7px; height: 7px; }
@@ -208,8 +216,13 @@
 </div>
 
 <script>
+const IS_WINDOWS = window.__LOCALAI_PLATFORM__ === "windows" ||
+  (!window.__LOCALAI_PLATFORM__ && /Win/i.test(navigator.platform || ""));
 if (window.__LOCALAI_NATIVE__) {
   document.body.classList.add("native-app");
+}
+if (IS_WINDOWS) {
+  document.body.classList.add("platform-windows");
 }
 
 const __nativePending = new Map();
@@ -218,19 +231,28 @@ window.__resolveNative = function(reqId, payload) {
   const cb = __nativePending.get(reqId);
   if (cb) { __nativePending.delete(reqId); cb(payload); }
 };
-function postSwift(msg) {
+function hasNativeBridge() {
+  return !!(
+    (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) ||
+    (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function")
+  );
+}
+function postNative(msg) {
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai) {
     window.webkit.messageHandlers.localai.postMessage(msg);
+  } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+    window.chrome.webview.postMessage(msg);
   }
 }
+const postSwift = postNative;
 function callNative(action, params = {}) {
-  if (!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.localai)) {
+  if (!hasNativeBridge()) {
     return Promise.resolve(null);
   }
   return new Promise(resolve => {
     const reqId = "h" + (++__nativeSeq);
     __nativePending.set(reqId, resolve);
-    postSwift(Object.assign({action, reqId}, params));
+    postNative(Object.assign({action, reqId}, params));
   });
 }
 
@@ -247,7 +269,7 @@ let lastPrompt = "";
 let lastOut = "";
 let defaultCloudId = "";
 let hasIndexedFiles = false;
-let voiceEngine = "apple";
+let voiceEngine = IS_WINDOWS ? "windows" : "apple";
 let voiceLanguage = "";
 let isRecording = false;
 let voicePrefix = "";
@@ -387,7 +409,7 @@ async function loadEngines() {
     hasIndexedFiles = !!(st.docs_stats && st.docs_stats.file_count > 0);
     document.getElementById("docsWrap").style.display = hasIndexedFiles ? "inline-flex" : "none";
     const cfg = st.settings || {};
-    voiceEngine = cfg.voice_engine || "apple";
+    voiceEngine = cfg.voice_engine || (IS_WINDOWS ? "windows" : "apple");
     voiceLanguage = cfg.voice_language || "";
     postSwift({
       action: "syncToolbarState",

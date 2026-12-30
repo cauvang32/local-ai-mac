@@ -17,6 +17,12 @@ if sys.platform == "darwin":
     DEFAULT_PROVIDERS_PATH = (
         Path.home() / "Library" / "Application Support" / "LocalAI" / "providers.json"
     )
+elif sys.platform == "win32":
+    DEFAULT_PROVIDERS_PATH = (
+        Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        / "LocalAI"
+        / "providers.json"
+    )
 else:
     DEFAULT_PROVIDERS_PATH = Path.home() / ".config" / "local-ai" / "providers.json"
 

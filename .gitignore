@@ -6,3 +6,6 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+windows/LocalAI/bin/
+windows/LocalAI/obj/
+windows/LocalAI/Assets/LocalAI.ico

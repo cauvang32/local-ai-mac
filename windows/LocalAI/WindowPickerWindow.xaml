@@ -1,0 +1,81 @@
+<Window x:Class="LocalAI.WindowPickerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Pick Window or Display"
+        Width="740"
+        Height="500"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResize"
+        MinWidth="540"
+        MinHeight="380"
+        ShowInTaskbar="False"
+        Topmost="True"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
+            <Button DockPanel.Dock="Right" Content="Refresh" Padding="12,5" Click="Refresh_Click"/>
+            <StackPanel>
+                <TextBlock Text="Pick a Window or Display" FontSize="16" FontWeight="SemiBold"/>
+                <TextBlock Text="Click any display or open window below to capture it directly into Local AI."
+                           Opacity="0.72" FontSize="12.5" Margin="0,2,0,0"/>
+            </StackPanel>
+        </DockPanel>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <ItemsControl x:Name="TargetsList">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <WrapPanel Orientation="Horizontal"/>
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Button Click="TargetCard_Click"
+                                Tag="{Binding}"
+                                Width="212"
+                                Height="164"
+                                Margin="0,0,12,12"
+                                Padding="8"
+                                Cursor="Hand"
+                                Background="#1C808080"
+                                BorderBrush="#33808080"
+                                BorderThickness="1">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Border Grid.Row="0" CornerRadius="6" ClipToBounds="True" Background="#22000000">
+                                    <Image Source="{Binding Thumbnail}" Stretch="Uniform"/>
+                                </Border>
+                                <TextBlock Grid.Row="1"
+                                           Text="{Binding Title}"
+                                           FontWeight="SemiBold"
+                                           FontSize="12"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,6,0,0"/>
+                                <TextBlock Grid.Row="2"
+                                           Text="{Binding Subtitle}"
+                                           Opacity="0.68"
+                                           FontSize="11"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </Grid>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+
+        <DockPanel Grid.Row="2" Margin="0,12,0,0">
+            <Button DockPanel.Dock="Right" Content="Cancel" Width="90" Padding="10,6" Click="Cancel_Click"/>
+            <TextBlock Text="Tip: Esc cancels without capturing." VerticalAlignment="Center" Opacity="0.65" FontSize="12"/>
+        </DockPanel>
+    </Grid>
+</Window>
