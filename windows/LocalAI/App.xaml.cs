@@ -8,6 +8,10 @@ public partial class App : Application
     private readonly string[] _startupArgs;
     private AppController? _controller;
 
+    public App() : this(Array.Empty<string>())
+    {
+    }
+
     public App(string[] startupArgs)
     {
         _startupArgs = startupArgs;

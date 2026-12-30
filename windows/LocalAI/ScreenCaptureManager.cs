@@ -159,7 +159,7 @@ public sealed class ScreenCaptureManager
 
         // 2. All visible non-cloaked top-level windows
         int selfPid = Environment.ProcessId;
-        EnumWindows((hwnd, _) =>
+        EnumWindows((hwnd, lParam) =>
         {
             if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
 
