@@ -28,34 +28,51 @@ jobs:
       - name: Validate backend, cloud client, scripts, and SQLite FTS5 self-test
         run: |
           python3 -m py_compile backend.py cloud_client.py
-          bash -n install-mac.sh download-qwen35-4b.sh scripts/build-dmg.sh
+          bash -n install-mac.sh download-qwen35-4b.sh scripts/build-dmg.sh scripts/setup-dev-cert.sh
           python3 - <<'PY'
-          import json, shutil, subprocess, sys, tempfile, time, urllib.request
+          import json, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
           from pathlib import Path
+          import cloud_client
+
+          # Verify Anthropic consecutive role merging
+          _, _, payload = cloud_client.build_anthropic_payload(
+              {"base_url": "https://api.anthropic.com/v1/messages", "model": "claude-sonnet-4-5", "api_key": "k"},
+              [{"role": "user", "content": "Hello"}, {"role": "user", "content": "World"}],
+          )
+          assert len(payload["messages"]) == 1 and "World" in payload["messages"][0]["content"]
 
           tmp = tempfile.mkdtemp(prefix="ci_localai_")
           proc = None
+          tok = "ci-test-secret-token"
           try:
               db_path = Path(tmp) / "docs.db"
               docs_dir = Path(tmp) / "docs"
               docs_dir.mkdir()
               (docs_dir / "rust.rs").write_text("tokio::select! { _ = a => {}, _ = b => {} }\n")
-              (docs_dir / "cpp.cpp").write_text("std::variant<int, double> v = 42;\n")
+              (docs_dir / "viet.md").write_text("Xin chào trí tuệ nhân tạo cục bộ trên macOS\n", encoding="utf-8")
 
               proc = subprocess.Popen(
                   [sys.executable, "backend.py", "--port", "11499", "--db", str(db_path),
                    "--models-dir", tmp, "--providers", str(Path(tmp) / "providers.json"),
-                   "--settings", str(Path(tmp) / "settings.json")],
+                   "--settings", str(Path(tmp) / "settings.json"), "--token", tok],
                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
               )
-              for _ in range(25):
+              for _ in range(30):
                   try:
-                      with urllib.request.urlopen("http://127.0.0.1:11499/api/status", timeout=1) as r:
+                      with urllib.request.urlopen("http://127.0.0.1:11499/api/health", timeout=1) as r:
                           if r.status == 200:
                               break
                   except Exception:
                       time.sleep(0.2)
 
+              # Unauthorized API call must be rejected with 403
+              try:
+                  urllib.request.urlopen("http://127.0.0.1:11499/api/status", timeout=2)
+                  raise AssertionError("Expected 403 without token")
+              except urllib.error.HTTPError as e:
+                  assert e.code == 403
+
+              hdrs = {"X-LocalAI-Token": tok}
               with urllib.request.urlopen("http://127.0.0.1:11499/", timeout=2) as r:
                   assert r.status == 200 and b"<title>Local AI" in r.read()
 
@@ -65,14 +82,22 @@ jobs:
               req = urllib.request.Request(
                   "http://127.0.0.1:11499/api/docs/add-folder",
                   data=json.dumps({"path": str(docs_dir)}).encode("utf-8"),
-                  headers={"Content-Type": "application/json"},
+                  headers={"Content-Type": "application/json", **hdrs},
               )
               with urllib.request.urlopen(req, timeout=5) as r:
                   assert json.loads(r.read().decode())["counts"]["indexed"] == 2
 
-              with urllib.request.urlopen("http://127.0.0.1:11499/api/docs/search?q=tokio::select!", timeout=3) as r:
+              # ASCII code search
+              req_s = urllib.request.Request("http://127.0.0.1:11499/api/docs/search?q=tokio::select!", headers=hdrs)
+              with urllib.request.urlopen(req_s, timeout=3) as r:
                   hits = json.loads(r.read().decode())["hits"]
                   assert hits and hits[0]["file_path"].endswith("rust.rs")
+
+              # Unicode (Vietnamese) FTS5 search
+              req_u = urllib.request.Request("http://127.0.0.1:11499/api/docs/search?q=" + urllib.parse.quote("trí tuệ"), headers=hdrs)
+              with urllib.request.urlopen(req_u, timeout=3) as r:
+                  hits = json.loads(r.read().decode())["hits"]
+                  assert hits and hits[0]["file_path"].endswith("viet.md")
 
               print("CI_BACKEND_SELFTEST_OK")
           finally:
@@ -83,10 +108,12 @@ jobs:
           PY
 
       - name: Build Universal Local AI.app, .dmg, and .zip
-        env:
-          VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '1.0.0' }}
         run: |
-          VERSION="${VERSION#v}" bash scripts/build-dmg.sh
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}" bash scripts/build-dmg.sh
+          else
+            bash scripts/build-dmg.sh
+          fi
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${VERSION:-2.2.1}"
+DEFAULT_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "2.3.0")"
+VERSION="${VERSION:-$DEFAULT_VERSION}"
 APP_NAME="Local AI.app"
 BUILD_DIR="$ROOT_DIR/build"
 DIST_DIR="$ROOT_DIR/dist"
@@ -16,16 +17,28 @@ echo "=== Building Universal macOS App ($VERSION) ==="
 rm -rf "$BUILD_DIR" "$DIST_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR" "$DMG_ROOT" "$DIST_DIR"
 
-echo "[1/5] Cross-compiling LocalAIShell.swift (x86_64 + arm64)..."
-SWIFT_FRAMEWORKS=(-framework Cocoa -framework WebKit -framework Carbon -framework Speech -framework AVFoundation)
+echo "[1/5] Cross-compiling macos/*.swift (x86_64 + arm64)..."
+SWIFT_FRAMEWORKS=(
+  -framework Cocoa
+  -framework WebKit
+  -framework Carbon
+  -framework Speech
+  -framework AVFoundation
+  -framework ScreenCaptureKit
+  -framework PDFKit
+  -framework UserNotifications
+  -framework ServiceManagement
+  -framework UniformTypeIdentifiers
+)
+SWIFT_SOURCES=("$ROOT_DIR"/macos/*.swift)
 
 swiftc -O -swift-version 5 -target x86_64-apple-macosx14.0 \
   "${SWIFT_FRAMEWORKS[@]}" \
-  "$ROOT_DIR/LocalAIShell.swift" -o "$BUILD_DIR/LocalAI-x86_64"
+  "${SWIFT_SOURCES[@]}" -o "$BUILD_DIR/LocalAI-x86_64"
 
 swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 \
   "${SWIFT_FRAMEWORKS[@]}" \
-  "$ROOT_DIR/LocalAIShell.swift" -o "$BUILD_DIR/LocalAI-arm64"
+  "${SWIFT_SOURCES[@]}" -o "$BUILD_DIR/LocalAI-arm64"
 
 lipo -create \
   "$BUILD_DIR/LocalAI-x86_64" \
@@ -55,6 +68,7 @@ cp "$ROOT_DIR/cloud_client.py" "$APP_DIR/Contents/Resources/cloud_client.py"
 cp "$ROOT_DIR/ui.html" "$APP_DIR/Contents/Resources/ui.html"
 cp "$ROOT_DIR/hud.html" "$APP_DIR/Contents/Resources/hud.html"
 cp "$ROOT_DIR/download-qwen35-4b.sh" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
+cp "$ROOT_DIR/VERSION" "$APP_DIR/Contents/Resources/VERSION"
 chmod +x "$APP_DIR/Contents/Resources/backend.py" "$APP_DIR/Contents/Resources/download-qwen35-4b.sh"
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
@@ -64,6 +78,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Local AI</string>
   <key>CFBundleExecutable</key>
   <string>LocalAI</string>
   <key>CFBundleIconFile</key>
@@ -80,9 +96,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Local AI connects to your local llama-server or Ollama instance on 127.0.0.1.</string>
@@ -90,6 +110,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>Local AI uses the microphone for on-device voice dictation.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Local AI uses Apple on-device Speech Recognition to transcribe voice prompts.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Local AI captures selected areas of your screen locally for OCR and visual assistance.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -175,8 +197,21 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "[4/5] Ad-hoc signing $APP_NAME..."
-codesign --force --deep --sign - "$APP_DIR"
+# Resolve signing identity: explicit env -> persistent local dev cert -> Apple Dev ID -> ad-hoc
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Local AI Dev Signer"'; then
+    SIGN_IDENTITY="Local AI Dev Signer"
+  fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "[4/5] Signing $APP_NAME with persistent identity: $SIGN_IDENTITY..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+  echo "[4/5] Ad-hoc signing $APP_NAME (tip: run scripts/setup-dev-cert.sh locally to preserve TCC permissions across rebuilds)..."
+  codesign --force --deep --sign - "$APP_DIR"
+fi
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo "[5/5] Packaging .dmg, .zip, and SHA256SUMS.txt..."

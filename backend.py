@@ -39,13 +39,20 @@ DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 
 if sys.platform == "darwin":
     DEFAULT_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "LocalAI"
+    DEFAULT_LOGS_DIR = Path.home() / "Library" / "Logs" / "LocalAI"
 else:
     DEFAULT_SUPPORT_DIR = Path.home() / ".local" / "share" / "local-ai-mac"
+    DEFAULT_LOGS_DIR = DEFAULT_SUPPORT_DIR / "logs"
 
 DEFAULT_DB_PATH = DEFAULT_SUPPORT_DIR / "docs.db"
 DEFAULT_MODELS_DIR = DEFAULT_SUPPORT_DIR / "models"
 DEFAULT_SETTINGS_PATH = DEFAULT_SUPPORT_DIR / "settings.json"
 LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / "dev.quocanh.localai.plist"
+MAX_JSON_BODY_BYTES = 50 * 1024 * 1024
+NATIVE_HELPER_BIN: str = os.environ.get("LOCALAI_NATIVE_HELPER", "").strip()
+_GPU_CACHE_LOCK = threading.Lock()
+_GPU_INFO_STATIC: dict[str, Any] | None = None
+_BATT_CACHE: tuple[float, bool] = (0.0, False)
 
 def _gguf_mirrors(repo: str, remote_name: str) -> list[str]:
     return [
@@ -155,10 +162,12 @@ class SettingsStore:
 
     def get(self) -> dict[str, Any]:
         defaults: dict[str, Any] = {
-            "idle_sleep_ac_min": 3,
-            "idle_sleep_batt_min": 1,
+            "idle_sleep_ac_min": 0,
+            "idle_sleep_batt_min": 15,
             "auto_wake": True,
             "default_engine": "local",
+            "default_gguf_path": "",
+            "default_ollama_model": "",
             "voice_engine": "apple",
             "voice_language": "",
             "whisper_model_path": "",
@@ -179,7 +188,8 @@ class SettingsStore:
         cur = self.get()
         allowed = (
             "idle_sleep_ac_min", "idle_sleep_batt_min", "auto_wake", "default_engine",
-            "voice_engine", "voice_language", "whisper_model_path", "tinyasr_cmd",
+            "default_gguf_path", "default_ollama_model", "voice_engine", "voice_language",
+            "whisper_model_path", "tinyasr_cmd",
         )
         for k in allowed:
             if k in patch:
@@ -479,13 +489,27 @@ class LocalStore:
     @staticmethod
     def _extract_text(file_path: Path) -> str:
         ext = file_path.suffix.lower()
-        if ext == ".pdf" and shutil.which("pdftotext"):
-            try:
-                res = subprocess.run(["pdftotext", "-layout", str(file_path), "-"], capture_output=True, timeout=30)
-                if res.returncode == 0:
-                    return res.stdout.decode("utf-8", errors="replace")
-            except Exception:
-                return ""
+        if ext == ".pdf":
+            if NATIVE_HELPER_BIN and os.access(NATIVE_HELPER_BIN, os.X_OK):
+                try:
+                    res = subprocess.run(
+                        [NATIVE_HELPER_BIN, "--extract-pdf", str(file_path)],
+                        capture_output=True, timeout=30, check=False,
+                    )
+                    if res.returncode == 0:
+                        txt = res.stdout.decode("utf-8", errors="replace")
+                        if txt.strip():
+                            return txt
+                except Exception:
+                    pass
+            if shutil.which("pdftotext"):
+                try:
+                    res = subprocess.run(["pdftotext", "-layout", str(file_path), "-"], capture_output=True, timeout=30)
+                    if res.returncode == 0:
+                        return res.stdout.decode("utf-8", errors="replace")
+                except Exception:
+                    return ""
+            return ""
         if ext in (".rtf", ".docx", ".doc") and shutil.which("textutil"):
             try:
                 res = subprocess.run(["textutil", "-convert", "txt", "-stdout", str(file_path)], capture_output=True, timeout=30)
@@ -617,18 +641,23 @@ class LocalStore:
 
     @staticmethod
     def _build_fts_query(query: str) -> str:
-        raw_tokens = re.findall(r"[A-Za-z0-9_]+", query)
+        raw_tokens = re.findall(r"\w+", query, re.UNICODE)
         seen: set[str] = set()
         tokens: list[str] = []
         for tok in raw_tokens:
-            low = tok.lower()
+            clean = tok.replace('"', "").strip("_")
+            if not clean:
+                continue
+            low = clean.lower()
             if len(low) < 2 and not low.isdigit():
                 continue
             if low not in seen:
                 seen.add(low)
-                tokens.append(f'"{tok}"')
+                tokens.append(f'"{clean}"')
         if not tokens and raw_tokens:
-            tokens = [f'"{raw_tokens[0]}"']
+            fallback = raw_tokens[0].replace('"', "")
+            if fallback:
+                tokens = [f'"{fallback}"']
         return " OR ".join(tokens)
 
     def search(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
@@ -817,13 +846,26 @@ class RuntimeState:
         self._proc_lock = threading.Lock()
         self.llama_proc: subprocess.Popen[bytes] | None = None
         self.active_gguf: str | None = None
+        self.last_model_path: str = str(settings_store.get().get("default_gguf_path", "") or "")
+        self.last_cpu_only: bool = False
         self.last_server_error: str | None = None
         self.last_activity_ts = time.time()
+        self._active_requests = 0
         self._stop_watchdog = threading.Event()
         threading.Thread(target=self._idle_watchdog_loop, daemon=True).start()
 
     def touch_activity(self) -> None:
         self.last_activity_ts = time.time()
+
+    def begin_request(self) -> None:
+        with self._proc_lock:
+            self._active_requests += 1
+        self.touch_activity()
+
+    def end_request(self) -> None:
+        with self._proc_lock:
+            self._active_requests = max(0, self._active_requests - 1)
+        self.touch_activity()
 
     def shutdown(self) -> None:
         self._stop_watchdog.set()
@@ -831,10 +873,13 @@ class RuntimeState:
 
     def _idle_watchdog_loop(self) -> None:
         while not self._stop_watchdog.wait(15.0):
+            with self._proc_lock:
+                if self._active_requests > 0:
+                    continue
             if not self.is_managed_running():
                 continue
             cfg = self.settings_store.get()
-            timeout_min = int(cfg.get("idle_sleep_batt_min", 1) if is_on_battery() else cfg.get("idle_sleep_ac_min", 3))
+            timeout_min = int(cfg.get("idle_sleep_batt_min", 15) if is_on_battery() else cfg.get("idle_sleep_ac_min", 0))
             if timeout_min <= 0:
                 continue
             if time.time() - self.last_activity_ts >= timeout_min * 60:
@@ -904,10 +949,18 @@ class RuntimeState:
             return True
         if not self.settings_store.get().get("auto_wake", True):
             return False
-        ggufs = self.find_gguf_models()
-        if not ggufs or not self.find_llama_server_bin():
+        if not self.find_llama_server_bin():
             return False
-        ok, _ = self.start_llama_server(ggufs[0]["path"], cpu_only=cpu_only, wait_sec=25.0)
+        preferred = self.last_model_path or str(self.settings_store.get().get("default_gguf_path", "") or "")
+        model_to_load = ""
+        if preferred and Path(preferred).expanduser().is_file():
+            model_to_load = str(Path(preferred).expanduser())
+        else:
+            ggufs = self.find_gguf_models()
+            if not ggufs:
+                return False
+            model_to_load = ggufs[0]["path"]
+        ok, _ = self.start_llama_server(model_to_load, cpu_only=(cpu_only or self.last_cpu_only), wait_sec=25.0)
         return ok
 
     def start_llama_server(self, model_path: str, cpu_only: bool = False, wait_sec: float = 5.0) -> tuple[bool, str]:
@@ -931,18 +984,32 @@ class RuntimeState:
             cmd.extend(["--mmproj", str(mmproj)])
 
         with self._proc_lock:
-            self.last_server_error = None
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
-            self.llama_proc = proc
-            self.active_gguf = mpath.name
-            self.touch_activity()
+            self.last_model_path = str(mpath)
+            self.last_cpu_only = cpu_only
+        self.settings_store.update({"default_gguf_path": str(mpath)})
+
+        DEFAULT_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = DEFAULT_LOGS_DIR / "llama-server.log"
+        log_file = open(log_path, "wb")
+        try:
+            with self._proc_lock:
+                self.last_server_error = None
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file, start_new_session=True)
+                self.llama_proc = proc
+                self.active_gguf = mpath.name
+                self.touch_activity()
+        finally:
+            # Child process inherits its own fd; close parent handle cleanly
+            log_file.close()
 
         deadline = time.time() + wait_sec
         while time.time() < deadline:
             if proc.poll() is not None:
                 err_out = ""
-                if proc.stderr is not None:
-                    err_out = proc.stderr.read().decode("utf-8", errors="replace").strip()[-400:]
+                try:
+                    err_out = log_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                except Exception:
+                    pass
                 with self._proc_lock:
                     self.llama_proc = None
                     self.active_gguf = None
@@ -990,36 +1057,45 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
 
 
 def get_macos_gpu_info() -> dict[str, Any]:
-    nullmoth_script = Path("/Library/NullMoth/ai/ai_install.sh")
-    info: dict[str, Any] = {
-        "platform": sys.platform,
-        "gpu_name": "Unknown GPU",
-        "metal": "",
-        "vram": "",
-        "on_battery": is_on_battery(),
-        "nullmoth_ai_staged": nullmoth_script.exists(),
-    }
-    if sys.platform != "darwin":
-        info["gpu_name"] = f"Linux host test mode ({os.uname().machine})"
-        return info
-    try:
-        res = subprocess.run(["system_profiler", "SPDisplaysDataType", "-json"], capture_output=True, text=True, timeout=5.0)
-        if res.returncode == 0:
-            gpus = json.loads(res.stdout).get("SPDisplaysDataType", [])
-            if gpus:
-                names = []
-                for g in gpus:
-                    model = g.get("sppci_model") or g.get("_name") or "GPU"
-                    vram = g.get("spdisplays_vram") or g.get("spdisplays_vram_shared") or ""
-                    metal = g.get("spdisplays_mtlgpufamilysupport") or g.get("spdisplays_metal") or ""
-                    names.append(f"{model}{f' ({vram})' if vram else ''}")
-                    if "nvidia" in model.lower() or "rtx" in model.lower() or not info["metal"]:
-                        info["metal"] = str(metal)
-                        info["vram"] = str(vram)
-                info["gpu_name"] = " · ".join(names)
-    except Exception:
-        pass
-    return info
+    global _GPU_INFO_STATIC, _BATT_CACHE
+    with _GPU_CACHE_LOCK:
+        if _GPU_INFO_STATIC is None:
+            nullmoth_script = Path("/Library/NullMoth/ai/ai_install.sh")
+            info: dict[str, Any] = {
+                "platform": sys.platform,
+                "gpu_name": "Unknown GPU",
+                "metal": "",
+                "vram": "",
+                "nullmoth_ai_staged": nullmoth_script.exists(),
+            }
+            if sys.platform != "darwin":
+                info["gpu_name"] = f"Linux host test mode ({os.uname().machine})"
+            else:
+                try:
+                    res = subprocess.run(["system_profiler", "SPDisplaysDataType", "-json"], capture_output=True, text=True, timeout=5.0)
+                    if res.returncode == 0:
+                        gpus = json.loads(res.stdout).get("SPDisplaysDataType", [])
+                        if gpus:
+                            names = []
+                            for g in gpus:
+                                model = g.get("sppci_model") or g.get("_name") or "GPU"
+                                vram = g.get("spdisplays_vram") or g.get("spdisplays_vram_shared") or ""
+                                metal = g.get("spdisplays_mtlgpufamilysupport") or g.get("spdisplays_metal") or ""
+                                names.append(f"{model}{f' ({vram})' if vram else ''}")
+                                if "nvidia" in model.lower() or "rtx" in model.lower() or not info["metal"]:
+                                    info["metal"] = str(metal)
+                                    info["vram"] = str(vram)
+                            info["gpu_name"] = " · ".join(names)
+                except Exception:
+                    pass
+            _GPU_INFO_STATIC = info
+
+        now = time.time()
+        if now - _BATT_CACHE[0] > 30.0:
+            _BATT_CACHE = (now, is_on_battery())
+        out = dict(_GPU_INFO_STATIC)
+        out["on_battery"] = _BATT_CACHE[1]
+        return out
 
 
 def get_full_status(
@@ -1055,11 +1131,27 @@ def get_full_status(
             pass
 
     gguf_files = runtime.find_gguf_models()
-    existing_names = {f["name"] for f in gguf_files}
+    all_model_files: set[str] = set()
+    for d in (
+        runtime.models_dir,
+        Path("/Library/NullMoth/ai/models"),
+        Path.home() / "Hackintosh-cuda" / "models",
+        Path.home() / "Models",
+        Path.home() / "models",
+    ):
+        if d.is_dir():
+            for fp in d.glob("*.gguf"):
+                try:
+                    if fp.stat().st_size > 1024 * 1024:
+                        all_model_files.add(fp.name)
+                except OSError:
+                    pass
+
     catalog_view = [
         {
             "id": e["id"], "name": e["name"], "size_label": e["size_label"],
-            "description": e["description"], "installed": e["files"][0]["filename"] in existing_names,
+            "description": e["description"],
+            "installed": all(f["filename"] in all_model_files for f in e["files"]),
         }
         for e in MODEL_CATALOG
     ]
@@ -1290,11 +1382,58 @@ def capture_macos_clipboard_image() -> tuple[bool, str]:
             os.remove(tmp_png)
 
 
+def normalize_image_file_to_data_url(fpath: Path) -> str:
+    """Convert any image file (JPEG/HEIC/TIFF/WebP/PNG) to a resized PNG data URL."""
+    ext = fpath.suffix.lower()
+    if sys.platform == "darwin" and shutil.which("sips"):
+        fd, tmp_png = tempfile.mkstemp(suffix=".png", prefix="localai-img-")
+        os.close(fd)
+        try:
+            res = subprocess.run(
+                ["sips", "-s", "format", "png", "-Z", "1600", str(fpath), "--out", tmp_png],
+                capture_output=True, timeout=15.0, check=False,
+            )
+            if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
+                b64 = base64.b64encode(Path(tmp_png).read_bytes()).decode("ascii")
+                return f"data:image/png;base64,{b64}"
+        finally:
+            if os.path.exists(tmp_png):
+                os.remove(tmp_png)
+    mime_map = {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif", ".heic": "image/heic", ".tiff": "image/tiff",
+    }
+    mime = mime_map.get(ext, "image/png")
+    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
 def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, str, int]:
     tmp_dir = tempfile.mkdtemp(prefix="localai-pdf-")
     try:
         pdf_path = Path(tmp_dir) / "doc.pdf"
         pdf_path.write_bytes(pdf_bytes)
+        out_prefix = str(Path(tmp_dir) / "page")
+        out_png = Path(f"{out_prefix}.png")
+
+        # Prefer native macOS PDFKit helper (zero Poppler dependency, crisp multi-page rendering)
+        if NATIVE_HELPER_BIN and os.access(NATIVE_HELPER_BIN, os.X_OK):
+            try:
+                res = subprocess.run(
+                    [NATIVE_HELPER_BIN, "--render-pdf", str(pdf_path), str(max(1, page)), str(out_png)],
+                    capture_output=True, text=True, timeout=30.0, check=False,
+                )
+                if res.returncode == 0 and out_png.exists():
+                    pages = 1
+                    try:
+                        pages = max(1, int(res.stdout.strip().splitlines()[0]))
+                    except Exception:
+                        pass
+                    b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
+                    return True, f"data:image/png;base64,{b64}", pages
+            except Exception:
+                pass
+
         pages = 1
         if shutil.which("pdfinfo"):
             info = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=5.0)
@@ -1302,8 +1441,6 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
                 if line.startswith("Pages:"):
                     pages = max(1, int(line.split(":", 1)[1].strip()))
         page = max(1, min(pages, page))
-        out_prefix = str(Path(tmp_dir) / "page")
-        out_png = Path(f"{out_prefix}.png")
         if shutil.which("pdftoppm"):
             subprocess.run(
                 ["pdftoppm", "-png", "-r", "180", "-f", str(page), "-l", str(page), "-singlefile", str(pdf_path), out_prefix],
@@ -1312,12 +1449,37 @@ def render_pdf_page_to_data_url(pdf_bytes: bytes, page: int = 1) -> tuple[bool, 
         elif sys.platform == "darwin" and shutil.which("sips"):
             subprocess.run(["sips", "-s", "format", "png", str(pdf_path), "--out", str(out_png)], capture_output=True, timeout=20.0, check=False)
         if not out_png.exists():
-            return False, "PDF rendering requires pdftoppm or macOS sips.", pages
+            return False, "PDF rendering requires macOS PDFKit or pdftoppm.", pages
         _resize_png_with_sips(str(out_png))
         b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
         return True, f"data:image/png;base64,{b64}", pages
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _ollama_keep_alive(settings_store: SettingsStore | None = None) -> Any:
+    if settings_store is None:
+        return -1
+    cfg = settings_store.get()
+    timeout_min = int(cfg.get("idle_sleep_batt_min", 15) if is_on_battery() else cfg.get("idle_sleep_ac_min", 0))
+    if timeout_min <= 0:
+        return -1
+    return f"{timeout_min}m"
+
+
+def _resolve_ollama_model(settings_store: SettingsStore | None = None) -> str:
+    if settings_store is not None:
+        pref = str(settings_store.get().get("default_ollama_model", "")).strip()
+        if pref:
+            return pref
+    try:
+        tags = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/tags", timeout=1.5)
+        models = [m["name"] for m in tags.get("models", []) if "name" in m]
+        if models:
+            return models[0]
+    except Exception:
+        pass
+    return "qwen3.5:4b"
 
 
 def run_sync_completion(
@@ -1326,6 +1488,7 @@ def run_sync_completion(
     pstore: cloud_client.ProviderStore,
     image_data_url: str = "",
     provider_id: str = "",
+    settings_store: SettingsStore | None = None,
 ) -> tuple[bool, str]:
     """Run a single synchronous completion (used by macOS NSServices and headless OCR)."""
     cloud_p = pstore.get_provider(provider_id) if provider_id else None
@@ -1342,40 +1505,57 @@ def run_sync_completion(
             ]
             return True, "".join(out).strip()
 
-        runtime.touch_activity()
-        if runtime.ensure_llama_running():
-            user_val: Any = (
-                [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_data_url}}]
-                if image_data_url
-                else prompt
-            )
-            payload = {
-                "messages": [msgs[0], {"role": "user", "content": user_val}],
-                "stream": False,
-                "temperature": 0.15,
-                "chat_template_kwargs": {"enable_thinking": False},
-            }
-            data = _http_json(f"{DEFAULT_LLAMA_HOST}/v1/chat/completions", payload=payload, timeout=120.0)
-            txt = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
-            return True, str(txt).strip()
+        runtime.begin_request()
+        try:
+            if runtime.ensure_llama_running():
+                user_val: Any = (
+                    [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_data_url}}]
+                    if image_data_url
+                    else prompt
+                )
+                payload = {
+                    "messages": [msgs[0], {"role": "user", "content": user_val}],
+                    "stream": False,
+                    "temperature": 0.15,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+                data = _http_json(f"{DEFAULT_LLAMA_HOST}/v1/chat/completions", payload=payload, timeout=120.0)
+                txt = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+                return True, str(txt).strip()
 
-        if _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.8):
-            umsg: dict[str, Any] = {"role": "user", "content": prompt}
-            if image_data_url:
-                umsg["images"] = [image_data_url.split(",", 1)[-1]]
-            payload = {
-                "model": "qwen3.5:4b",
-                "messages": [msgs[0], umsg],
-                "stream": False,
-                "think": False,
-                "keep_alive": "3m",
-            }
-            data = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/chat", payload=payload, timeout=120.0)
-            return True, str((data.get("message") or {}).get("content", "")).strip()
+            if _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.8):
+                umsg: dict[str, Any] = {"role": "user", "content": prompt}
+                if image_data_url:
+                    umsg["images"] = [image_data_url.split(",", 1)[-1]]
+                payload = {
+                    "model": _resolve_ollama_model(settings_store),
+                    "messages": [msgs[0], umsg],
+                    "stream": False,
+                    "think": False,
+                    "keep_alive": _ollama_keep_alive(settings_store),
+                }
+                data = _http_json(f"{DEFAULT_OLLAMA_HOST}/api/chat", payload=payload, timeout=120.0)
+                return True, str((data.get("message") or {}).get("content", "")).strip()
+        finally:
+            runtime.end_request()
+
+        # Fall back to configured default cloud provider if no local engine is available
+        default_cloud = pstore.get_default_provider()
+        if default_cloud:
+            out = [
+                str(v)
+                for k, v in cloud_client.chat_stream_cloud(default_cloud, msgs, image_data_url=image_data_url)
+                if k == "content"
+            ]
+            return True, "".join(out).strip()
 
         return False, "No local AI server or cloud API configured."
     except Exception as exc:
         return False, str(exc)
+
+
+class _ClientDisconnected(Exception):
+    pass
 
 
 def make_handler(
@@ -1384,36 +1564,77 @@ def make_handler(
     downloader: ModelDownloader,
     pstore: cloud_client.ProviderStore,
     settings_store: SettingsStore,
+    auth_token: str = "",
+    listen_port: int = DEFAULT_PORT,
 ):
+    allowed_hosts = {f"127.0.0.1:{listen_port}", f"localhost:{listen_port}", "127.0.0.1", "localhost"}
+    allowed_origins = {f"http://127.0.0.1:{listen_port}", f"http://localhost:{listen_port}"}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
+        def _is_authorized(self, parsed: urllib.parse.ParseResult, is_api: bool) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host and host not in allowed_hosts:
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in allowed_origins:
+                return False
+            if is_api and auth_token:
+                hdr_tok = (self.headers.get("X-LocalAI-Token") or "").strip()
+                if hdr_tok == auth_token:
+                    return True
+                qs = urllib.parse.parse_qs(parsed.query)
+                if qs.get("token", [""])[0] == auth_token:
+                    return True
+                return False
+            return True
+
         def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(obj).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > MAX_JSON_BODY_BYTES:
+                raise ValueError("Request body too large")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
 
-        def _sse_event(self, event: str, payload: Any) -> None:
+        def _sse_event(self, event: str, payload: Any, cancel_event: threading.Event | None = None) -> None:
             msg = f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
-            self.wfile.write(msg)
-            self.wfile.flush()
+            try:
+                self.wfile.write(msg)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                if cancel_event is not None:
+                    cancel_event.set()
+                raise _ClientDisconnected() from exc
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path == "/api/health":
+                self._send_json({"ok": True, "pid": os.getpid()})
+                return
+
+            is_api = path.startswith("/api/")
+            if not self._is_authorized(parsed, is_api=is_api):
+                self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
+
             if path in ("/", "/index.html"):
                 html = (APP_DIR / "ui.html").read_bytes()
                 self.send_response(HTTPStatus.OK)
@@ -1484,6 +1705,9 @@ def make_handler(
 
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if not self._is_authorized(parsed, is_api=True):
+                self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
             if parsed.path.startswith("/api/conversations/"):
                 cid = parsed.path[len("/api/conversations/"):].strip("/")
                 self._send_json({"ok": store.delete_conversation(cid)})
@@ -1496,6 +1720,9 @@ def make_handler(
 
         def do_PATCH(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if not self._is_authorized(parsed, is_api=True):
+                self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
             if parsed.path.startswith("/api/conversations/"):
                 cid = parsed.path[len("/api/conversations/"):].strip("/")
                 body = self._read_json()
@@ -1506,6 +1733,9 @@ def make_handler(
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if not self._is_authorized(parsed, is_api=True):
+                self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
 
             if path == "/api/settings":
                 self._send_json(settings_store.update(self._read_json()))
@@ -1570,8 +1800,26 @@ def make_handler(
                     self._send_json({"ok": False, "error": "Empty text"}, status=HTTPStatus.BAD_REQUEST)
                     return
                 prefix = TRANSFORM_PROMPTS.get(mode, TRANSFORM_PROMPTS["rewrite"])
-                ok, result = run_sync_completion(f"{prefix}{text}", runtime, pstore, provider_id=provider_id)
+                ok, result = run_sync_completion(
+                    f"{prefix}{text}", runtime, pstore,
+                    provider_id=provider_id, settings_store=settings_store,
+                )
                 self._send_json({"ok": ok, "result": result if ok else "", "error": "" if ok else result})
+                return
+
+            if path == "/api/capture/headless-ocr-image":
+                b = self._read_json()
+                data_url = str(b.get("image_data_url", "")).strip()
+                if not data_url:
+                    self._send_json({"ok": False, "error": "Missing image data"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                ocr_ok, txt = run_sync_completion(
+                    "Transcribe all visible text or code accurately. Preserve indentation. Output only the extracted text.",
+                    runtime, pstore, image_data_url=data_url, settings_store=settings_store,
+                )
+                if ocr_ok and txt:
+                    copy_to_clipboard(txt)
+                self._send_json({"ok": ocr_ok, "text": txt, "error": "" if ocr_ok else txt})
                 return
 
             if path == "/api/capture/headless-ocr":
@@ -1582,7 +1830,7 @@ def make_handler(
                 notify_macos("Local AI OCR", "Reading captured area…")
                 ocr_ok, txt = run_sync_completion(
                     "Transcribe all visible text or code accurately. Preserve indentation. Output only the extracted text.",
-                    runtime, pstore, image_data_url=data_url,
+                    runtime, pstore, image_data_url=data_url, settings_store=settings_store,
                 )
                 if ocr_ok and txt:
                     copy_to_clipboard(txt)
@@ -1604,16 +1852,16 @@ def make_handler(
                         self._send_json({"ok": False, "error": data_url})
                         return
                 else:
-                    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-                    data_url = f"data:image/png;base64,{b64}"
+                    data_url = normalize_image_file_to_data_url(fpath)
                 ocr_ok, txt = run_sync_completion(
                     "Transcribe all visible text or code from this file accurately. Output only the extracted content.",
-                    runtime, pstore, image_data_url=data_url,
+                    runtime, pstore, image_data_url=data_url, settings_store=settings_store,
                 )
                 if ocr_ok and txt:
                     copy_to_clipboard(txt)
-                    notify_macos(f"OCR Copied: {fpath.name}", txt)
-                self._send_json({"ok": ocr_ok, "text": txt})
+                    if not NATIVE_HELPER_BIN:
+                        notify_macos(f"OCR Copied: {fpath.name}", txt)
+                self._send_json({"ok": ocr_ok, "text": txt, "name": fpath.name})
                 return
 
             if path == "/api/capture/read-file":
@@ -1803,6 +2051,7 @@ def make_handler(
             acc_content: list[str] = []
             acc_thinking: list[str] = []
             stats_out: dict[str, Any] = {}
+            cancel_event = threading.Event()
 
             try:
                 cloud_p = pstore.get_provider(provider_id) if provider_id else None
@@ -1812,42 +2061,58 @@ def make_handler(
                         if h.get("role") in ("user", "assistant") and h.get("content"):
                             msgs.append({"role": h["role"], "content": h["content"]})
                     msgs.append({"role": "user", "content": user_content})
-                    for kind, val in cloud_client.chat_stream_cloud(cloud_p, msgs, image_data_url=image_data_url):
+                    for kind, val in cloud_client.chat_stream_cloud(
+                        cloud_p, msgs, image_data_url=image_data_url, cancel_event=cancel_event
+                    ):
+                        if cancel_event.is_set():
+                            break
                         if kind == "thinking":
                             acc_thinking.append(str(val))
-                            self._sse_event("thinking", {"text": str(val)})
+                            self._sse_event("thinking", {"text": str(val)}, cancel_event)
                         elif kind == "content":
                             acc_content.append(str(val))
-                            self._sse_event("content", {"text": str(val)})
+                            self._sse_event("content", {"text": str(val)}, cancel_event)
                         elif kind == "stats":
                             stats_out = dict(val)
                 else:
-                    runtime.touch_activity()
-                    chosen = backend
-                    if chosen == "auto":
-                        if runtime.ensure_llama_running(cpu_only=cpu_only):
-                            chosen = "llama-server"
-                        elif _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.6):
-                            chosen = "ollama"
-                        else:
-                            raise RuntimeError(
-                                "No on-device engine is running. "
-                                "Download a model in Settings or choose a Cloud provider."
-                            )
-                    elif chosen == "llama-server":
-                        runtime.ensure_llama_running(cpu_only=cpu_only)
+                    runtime.begin_request()
+                    try:
+                        chosen = backend
+                        if chosen == "auto":
+                            if runtime.ensure_llama_running(cpu_only=cpu_only):
+                                chosen = "llama-server"
+                            elif _http_ok(f"{DEFAULT_OLLAMA_HOST}/api/version", timeout=0.6):
+                                chosen = "ollama"
+                            else:
+                                raise RuntimeError(
+                                    "No on-device engine is running. "
+                                    "Download a model in Settings or choose a Cloud provider."
+                                )
+                        elif chosen == "llama-server":
+                            runtime.ensure_llama_running(cpu_only=cpu_only)
 
-                    if chosen == "llama-server":
-                        stats_out = self._stream_llama_server(
-                            sys_prompt, history, user_content, image_data_url, think, acc_content, acc_thinking
-                        )
-                    else:
-                        stats_out = self._stream_ollama(
-                            model, sys_prompt, history, user_content, image_data_url, think, cpu_only, acc_content, acc_thinking
-                        )
+                        if chosen == "llama-server":
+                            stats_out = self._stream_llama_server(
+                                sys_prompt, history, user_content, image_data_url, think,
+                                acc_content, acc_thinking, cancel_event,
+                            )
+                        else:
+                            stats_out = self._stream_ollama(
+                                model, sys_prompt, history, user_content, image_data_url, think,
+                                cpu_only, acc_content, acc_thinking, cancel_event,
+                            )
+                    finally:
+                        runtime.end_request()
 
                 if stats_out:
-                    self._sse_event("stats", stats_out)
+                    self._sse_event("stats", stats_out, cancel_event)
+                if save_chat and conv_id and (acc_content or acc_thinking):
+                    store.add_message(
+                        conv_id, "assistant", "".join(acc_content).strip(),
+                        thinking="".join(acc_thinking).strip(),
+                        sources=sources_payload, stats=stats_out, lang=lang,
+                    )
+            except _ClientDisconnected:
                 if save_chat and conv_id and (acc_content or acc_thinking):
                     store.add_message(
                         conv_id, "assistant", "".join(acc_content).strip(),
@@ -1855,16 +2120,20 @@ def make_handler(
                         sources=sources_payload, stats=stats_out, lang=lang,
                     )
             except Exception as exc:
-                self._sse_event("error", {"error": str(exc)})
+                try:
+                    self._sse_event("error", {"error": str(exc)}, cancel_event)
+                except _ClientDisconnected:
+                    pass
             finally:
                 try:
-                    self._sse_event("done", {})
+                    self._sse_event("done", {}, cancel_event)
                 except Exception:
                     pass
 
         def _stream_llama_server(
             self, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
             image_data_url: str, think: bool, acc_content: list[str], acc_thinking: list[str],
+            cancel_event: threading.Event,
         ) -> dict[str, Any]:
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for h in history[-8:]:
@@ -1889,6 +2158,8 @@ def make_handler(
             usage_tokens = 0
             with urllib.request.urlopen(req, timeout=180.0) as resp:
                 for raw in resp:
+                    if cancel_event.is_set():
+                        break
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line or not line.startswith("data:"):
                         continue
@@ -1906,12 +2177,12 @@ def make_handler(
                     if reasoning:
                         chunk_count += 1
                         acc_thinking.append(reasoning)
-                        self._sse_event("thinking", {"text": reasoning})
+                        self._sse_event("thinking", {"text": reasoning}, cancel_event)
                     content = delta.get("content")
                     if content:
                         chunk_count += 1
                         acc_content.append(content)
-                        self._sse_event("content", {"text": content})
+                        self._sse_event("content", {"text": content}, cancel_event)
             elapsed = max(0.05, time.time() - t0)
             tokens = usage_tokens or chunk_count
             return {"tokens": tokens, "elapsed_s": round(elapsed, 2), "tps": round(tokens / elapsed, 1), "backend": "On-Device"}
@@ -1919,6 +2190,7 @@ def make_handler(
         def _stream_ollama(
             self, model: str, sys_prompt: str, history: list[dict[str, Any]], user_content: str,
             image_data_url: str, think: bool, cpu_only: bool, acc_content: list[str], acc_thinking: list[str],
+            cancel_event: threading.Event,
         ) -> dict[str, Any]:
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             for h in history[-8:]:
@@ -1933,7 +2205,10 @@ def make_handler(
                 opts["num_gpu"] = 0
 
             def _open(include_think: bool):
-                payload: dict[str, Any] = {"model": model, "messages": messages, "stream": True, "keep_alive": "3m", "options": opts}
+                payload: dict[str, Any] = {
+                    "model": model, "messages": messages, "stream": True,
+                    "keep_alive": _ollama_keep_alive(settings_store), "options": opts,
+                }
                 if include_think:
                     payload["think"] = think
                 req = urllib.request.Request(
@@ -1957,6 +2232,8 @@ def make_handler(
             eval_ns = 0
             with resp_ctx as resp:
                 for raw in resp:
+                    if cancel_event.is_set():
+                        break
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
@@ -1966,10 +2243,10 @@ def make_handler(
                     msg = data.get("message") or {}
                     if msg.get("thinking"):
                         acc_thinking.append(msg["thinking"])
-                        self._sse_event("thinking", {"text": msg["thinking"]})
+                        self._sse_event("thinking", {"text": msg["thinking"]}, cancel_event)
                     if msg.get("content"):
                         acc_content.append(msg["content"])
-                        self._sse_event("content", {"text": msg["content"]})
+                        self._sse_event("content", {"text": msg["content"]}, cancel_event)
                     if data.get("done"):
                         eval_count = int(data.get("eval_count") or 0)
                         eval_ns = int(data.get("eval_duration") or 0)
@@ -1984,13 +2261,20 @@ def make_handler(
 
 
 def main() -> int:
+    global NATIVE_HELPER_BIN
     parser = argparse.ArgumentParser(description="Local AI macOS backend")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", type=str, default=str(DEFAULT_DB_PATH))
     parser.add_argument("--models-dir", type=str, default=str(DEFAULT_MODELS_DIR))
     parser.add_argument("--providers", type=str, default=str(cloud_client.DEFAULT_PROVIDERS_PATH))
     parser.add_argument("--settings", type=str, default=str(DEFAULT_SETTINGS_PATH))
+    parser.add_argument("--token", type=str, default=os.environ.get("LOCALAI_TOKEN", ""))
+    parser.add_argument("--native-helper", type=str, default=os.environ.get("LOCALAI_NATIVE_HELPER", ""))
+    parser.add_argument("--watch-stdin", action="store_true", help="Exit cleanly if parent stdin pipe closes")
     args = parser.parse_args()
+
+    if args.native_helper:
+        NATIVE_HELPER_BIN = args.native_helper.strip()
 
     store = LocalStore(Path(args.db))
     settings_store = SettingsStore(Path(args.settings))
@@ -1998,7 +2282,12 @@ def main() -> int:
     downloader = ModelDownloader(Path(args.models_dir))
     pstore = cloud_client.ProviderStore(Path(args.providers))
 
+    cleaned = threading.Event()
+
     def _cleanup(*_a: Any) -> None:
+        if cleaned.is_set():
+            return
+        cleaned.set()
         downloader.cancel()
         runtime.shutdown()
         store.close()
@@ -2006,7 +2295,30 @@ def main() -> int:
     atexit.register(_cleanup)
     signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(store, runtime, downloader, pstore, settings_store))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", args.port),
+        make_handler(
+            store, runtime, downloader, pstore, settings_store,
+            auth_token=args.token.strip(), listen_port=args.port,
+        ),
+    )
+
+    if args.watch_stdin:
+        def _watch_parent() -> None:
+            try:
+                while True:
+                    chunk = sys.stdin.buffer.read(64)
+                    if not chunk:
+                        break
+            except Exception:
+                pass
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+
+        threading.Thread(target=_watch_parent, daemon=True).start()
+
     print(f"Local AI backend listening on http://127.0.0.1:{args.port}", flush=True)
     try:
         server.serve_forever()

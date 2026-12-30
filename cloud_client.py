@@ -306,24 +306,31 @@ def build_anthropic_payload(
         is_last_user = role == "user" and idx == len(messages) - 1
         if is_last_user and image_data_url:
             mime, b64 = _parse_data_url(image_data_url)
-            anth_msgs.append(
+            block_content: Any = [
                 {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {"type": "base64", "media_type": mime, "data": b64},
-                        },
-                        {"type": "text", "text": content},
-                    ],
-                }
-            )
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": b64},
+                },
+                {"type": "text", "text": content},
+            ]
         else:
-            anth_msgs.append({"role": role, "content": content})
+            block_content = content
+
+        # Merge consecutive same-role messages (Anthropic requires alternating user/assistant)
+        if anth_msgs and anth_msgs[-1]["role"] == role:
+            prev = anth_msgs[-1]["content"]
+            if isinstance(prev, list) or isinstance(block_content, list):
+                prev_list = prev if isinstance(prev, list) else [{"type": "text", "text": str(prev)}]
+                next_list = block_content if isinstance(block_content, list) else [{"type": "text", "text": str(block_content)}]
+                anth_msgs[-1]["content"] = prev_list + next_list
+            else:
+                anth_msgs[-1]["content"] = f"{prev}\n\n{block_content}"
+        else:
+            anth_msgs.append({"role": role, "content": block_content})
 
     payload: dict[str, Any] = {
         "model": provider["model"],
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "messages": anth_msgs,
         "stream": stream,
     }
@@ -425,21 +432,32 @@ def chat_stream_cloud(
 def test_provider(provider: dict[str, Any]) -> tuple[bool, str]:
     """Send a minimal test prompt to verify connectivity & API key."""
     t0 = time.time()
+    cancel_ev = threading.Event()
+    gen = None
     try:
         out: list[str] = []
-        for kind, val in chat_stream_cloud(
+        gen = chat_stream_cloud(
             provider,
             messages=[{"role": "user", "content": "Reply with exactly: OK"}],
-        ):
+            cancel_event=cancel_ev,
+        )
+        for kind, val in gen:
             if kind == "content":
                 out.append(str(val))
                 if len("".join(out)) >= 12:
+                    cancel_ev.set()
                     break
         dt = time.time() - t0
         preview = "".join(out).strip()[:40] or "connected"
         return True, f"Connected in {dt:.1f}s ({preview})"
     except Exception as exc:
         return False, str(exc)
+    finally:
+        if gen is not None:
+            try:
+                gen.close()
+            except Exception:
+                pass
 
 
 def transcribe_audio_cloud(provider: dict[str, Any], wav_path: str | os.PathLike[str]) -> str:
